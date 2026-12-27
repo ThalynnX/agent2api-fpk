@@ -1,15 +1,21 @@
 name: 构建飞牛 fpk
 
 # 从上游 Agent2API 最新源码在 Actions 上原生编译（复用上游 Dockerfile 的 bundle 阶段，
-# glibc 基线 / CPU 基线 / arm64 交叉编译全部和官方发行一致），再打成飞牛 fpk。
+# glibc 基线 / CPU 基线 / 交叉工具链全部和官方发行一致），再打成飞牛 fpk。
+#
+# 为什么把编译按架构拆成两个 job（matrix）：
+#   起初是一个 job 里 `--platform linux/amd64,linux/arm64` 并行编两个架构，两次都在
+#   15~18 分钟处退出 1 —— 单台 ubuntu-latest 同时跑两份 thin-LTO 的 Rust 链接 +
+#   两套 buildx 层，内存/磁盘压力太大。拆开后两个架构各用一台 runner，谁挂了都能
+#   单独重试，也不会互相拖死。
 #
 # 触发：
 #   · push 到 main（改了 manifest / cmd / config / wizard / app / assets / 本工作流）
-#   · 每日 03:45 CST 检查上游是否发新正式版（同版本已有 Release 则跳过）
+#   · 每日 03:45 CST 检查上游是否发新正式版（同版本 + 同打包工程已出过包则跳过）
 #   · 手动 workflow_dispatch：可选内核通道 / 指定 tag / 强制重出
 #
 # 每次跑完都会把结论写回 status/last-build.json（失败时附 status/last-failure.log），
-# 方便在仓库里直接看到上次构建到底卡在哪一步。
+# 编译日志也以 artifact 留存。
 
 on:
   workflow_dispatch:
@@ -20,7 +26,7 @@ on:
         options: ['auto', 'stable', 'edge']
         default: auto
       upstream_ref:
-        description: '手动指定上游 tag 或分支（留空按内核通道自动选择）'
+        description: '手动指定上游 tag 或分支（留空按内核通道自动选）'
         required: false
         default: ''
       force:
@@ -102,10 +108,17 @@ jobs:
           DAY="$(TZ=Asia/Shanghai date +%Y%m%d)"
           if [ "$CH" = "stable" ]; then VERSION="$BASE"; else VERSION="${BASE}-${CH}${DAY}"; fi
 
+          # 跳过条件：同版本 Release 已存在 **且** 里面记录的打包工程 commit 与本次 HEAD 相同。
+          # 只改包脚本、不改上游时也会重出一次（否则修完坑拿不到新包）。
           SKIP=false
           if [ "$FORCE" != "true" ] && gh release view "fnos-v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            SKIP=true
-            echo "已存在 fnos-v${VERSION} 的产物，本次跳过（需要重出请勾 force）"
+            BODY="$(gh release view "fnos-v${VERSION}" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' || true)"
+            if printf '%s' "$BODY" | grep -q "packaging_commit=${GITHUB_SHA}"; then
+              SKIP=true
+              echo "fnos-v${VERSION} 已存在且打包工程就是当前 commit，跳过"
+            else
+              echo "fnos-v${VERSION} 已存在但打包工程变过，重出并覆盖资产"
+            fi
           fi
 
           {
@@ -118,11 +131,15 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   build:
-    name: 编译 amd64 / arm64 内核
+    name: 编译内核（${{ matrix.arch }}）
     needs: resolve
     if: ${{ needs.resolve.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@v4
 
@@ -139,30 +156,31 @@ jobs:
           test -d src/desktop-tauri/ui
           test -f src/desktop-tauri/src-tauri/Cargo.lock
           echo "源码就位：$(du -sh src | cut -f1)"
-          head -3 src/desktop-tauri/src-tauri/Cargo.toml
+          df -h /
+          free -m
 
       - uses: docker/setup-buildx-action@v3
 
-      - name: 编译双架构内核（复用上游 Dockerfile 的 bundle 阶段）
+      - name: 编译 ${{ matrix.arch }} 内核（上游 Dockerfile 的 bundle 阶段）
         run: |
-          set -euo pipefail
+          set -o pipefail
           docker buildx build \
-            --platform linux/amd64,linux/arm64 \
+            --platform linux/${{ matrix.arch }} \
             --target bundle \
             --output type=local,dest=out \
-            -f src/Dockerfile src
+            --cache-from type=gha,scope=fpk-${{ matrix.arch }} \
+            --cache-to type=gha,mode=max,scope=fpk-${{ matrix.arch }} \
+            -f src/Dockerfile src 2>&1 | tee build.log
+          tail -n 20 build.log
           ls -la out
-          ls -la out/linux_amd64 out/linux_arm64
 
       - name: 校验产物架构与界面
         run: |
           set -euo pipefail
-          file out/linux_amd64/agent2api-server
-          file out/linux_arm64/agent2api-server
-          readelf -h out/linux_amd64/agent2api-server | grep -E 'Class|Machine'
-          readelf -h out/linux_arm64/agent2api-server | grep -E 'Class|Machine'
-          test -f out/linux_amd64/ui/index.html
-          du -h out/linux_amd64/agent2api-server out/linux_arm64/agent2api-server
+          file out/agent2api-server
+          readelf -h out/agent2api-server | grep -E 'Class|Machine'
+          test -f out/ui/index.html
+          du -h out/agent2api-server
 
       - name: 归档内核与面板资源
         env:
@@ -171,12 +189,14 @@ jobs:
           CHANNEL: ${{ needs.resolve.outputs.channel }}
           VERSION: ${{ needs.resolve.outputs.version }}
           BASE: ${{ needs.resolve.outputs.base_version }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           mkdir -p payload
-          install -m 0755 out/linux_amd64/agent2api-server payload/agent2api-server-amd64
-          install -m 0755 out/linux_arm64/agent2api-server payload/agent2api-server-arm64
-          tar -czf payload/ui.tar.gz -C out/linux_amd64 ui
+          install -m 0755 out/agent2api-server "payload/agent2api-server-${ARCH}"
+          if [ "$ARCH" = "amd64" ]; then
+            tar -czf payload/ui.tar.gz -C out ui
+          fi
           {
             echo "upstream_repo=${UPSTREAM_REPO}"
             echo "upstream_ref=${REF}"
@@ -190,10 +210,20 @@ jobs:
           } > payload/BUILD-INFO
           ls -la payload
 
-      - uses: actions/upload-artifact@v4
+      - name: 上传内核产物
+        uses: actions/upload-artifact@v4
         with:
-          name: payload
+          name: payload-${{ matrix.arch }}
           path: payload/*
+          retention-days: 7
+
+      - name: 上传编译日志（不论成败）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.arch }}
+          path: build.log
+          if-no-files-found: ignore
           retention-days: 7
 
   package:
@@ -205,14 +235,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
+      - name: 取回两个架构的内核
+        uses: actions/download-artifact@v4
         with:
-          name: payload
+          pattern: payload-*
           path: payload
+          merge-multiple: true
 
       - name: 准备 fnpack
         run: |
           set -euo pipefail
+          ls -la payload
           for i in 1 2 3 4 5; do
             if curl -sfL --connect-timeout 20 --max-time 300 \
               "https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64" -o /tmp/fnpack; then
@@ -326,8 +359,11 @@ jobs:
             echo ''
             echo "- 上游源码：${UPSTREAM_REPO} @ ${REF}（通道 ${CHANNEL}）"
             echo "- 提交 SHA：${SHA}"
+            echo "- 打包工程：ThalynnX/agent2api-fpk @ ${GITHUB_SHA}"
             echo "- 编译：GitHub Actions · docker buildx · rust:1-bookworm（glibc 2.36）· linux/amd64 + linux/arm64"
             echo "- 说明：未修改上游源码；对应源码即上述 tag/SHA"
+            echo ''
+            echo "packaging_commit=${GITHUB_SHA}"
             echo ''
             echo '### 下载哪个'
             echo ''
@@ -343,9 +379,12 @@ jobs:
             echo '2. 在「网关 Key」页创建一把 Key'
             echo "3. 客户端 base_url 填 http://<NAS IP>:3065/v1"
             echo ''
+            echo '升级：在飞牛应用中心直接安装新版 fpk 即可（数据保留、旧内核自动备份、自检不过自动回滚）。'
+            echo ''
             echo '详见仓库 README。'
           } > /tmp/notes.md
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Agent2API ${VERSION}（飞牛 fpk）" --notes-file /tmp/notes.md
+          gh release edit "$TAG" --notes-file /tmp/notes.md
           gh release upload "$TAG" dist/* --clobber
           gh release view "$TAG" --json assets --jq '.assets[] | "\(.name)  \(.size) bytes"'
 
@@ -356,6 +395,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: 取回编译日志
+        if: ${{ needs.build.result != 'success' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: build-log-*
+          path: logs
+          merge-multiple: true
 
       - name: 写入 status/last-build.json（失败附日志）
         env:
@@ -388,15 +436,20 @@ jobs:
 
           rm -f status/last-failure.log
           if [ "${BUILD}" != "success" ] || [ "${PACKAGE}" != "success" ]; then
-            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
-              --jq '.jobs[] | select(.conclusion=="failure") | .id' > /tmp/failed_ids.txt 2>/dev/null || true
             : > /tmp/failed.log
-            while read -r jid; do
-              [ -n "$jid" ] || continue
-              gh run view --job "$jid" --log >> /tmp/failed.log 2>/dev/null || true
-            done < /tmp/failed_ids.txt
+            if [ -d logs ]; then cat logs/*.log >> /tmp/failed.log 2>/dev/null || true; fi
+            if [ ! -s /tmp/failed.log ]; then
+              gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
+                --jq '.jobs[] | select(.conclusion=="failure") | .id' > /tmp/failed_ids.txt 2>/dev/null || true
+              while read -r jid; do
+                [ -n "$jid" ] || continue
+                gh run view --job "$jid" --log >> /tmp/failed.log 2>/dev/null || true
+              done < /tmp/failed_ids.txt
+            fi
             if [ -s /tmp/failed.log ]; then
-              tail -c 20000 /tmp/failed.log > status/last-failure.log || true
+              grep -nE "error|Error|ERROR|failed|FAILED|no space|Killed|signal|exit code" /tmp/failed.log | tail -n 60 > status/last-failure.log || true
+              printf '\n===== 日志尾部 =====\n' >> status/last-failure.log
+              tail -c 15000 /tmp/failed.log >> status/last-failure.log || true
             fi
           fi
 
