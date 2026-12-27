@@ -1,13 +1,9 @@
 {
-  "run_id": "52106396477",
-  "run_number": "4",
-  "event": "push",
-  "generated_at": "2026-12-27 20:21:08 CST",
-  "resolve": "success",
+  "generated_at": "2026-12-27 22:39:30 CST",
+  "run_id": "52122994002",
   "build": "failure",
   "package": "skipped",
-  "version": "3.7.7",
-  "skip": "false",
   "upstream_ref": "v3.7.7",
-  "upstream_sha": "ea45a84f8f46a11a1811a8cfd66745136d0041ec"
+  "upstream_sha": "ea45a84f8f46a11a1811a8cfd66745136d0041ec",
+  "version": "3.7.7"
 }
