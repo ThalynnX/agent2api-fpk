@@ -3,19 +3,15 @@ name: 构建飞牛 fpk
 # 从上游 Agent2API 最新源码在 Actions 上原生编译（复用上游 Dockerfile 的 bundle 阶段，
 # glibc 基线 / CPU 基线 / 交叉工具链全部和官方发行一致），再打成飞牛 fpk。
 #
-# 为什么把编译按架构拆成两个 job（matrix）：
-#   起初是一个 job 里 `--platform linux/amd64,linux/arm64` 并行编两个架构，两次都在
-#   15~18 分钟处退出 1 —— 单台 ubuntu-latest 同时跑两份 thin-LTO 的 Rust 链接 +
-#   两套 buildx 层，内存/磁盘压力太大。拆开后两个架构各用一台 runner，谁挂了都能
-#   单独重试，也不会互相拖死。
+# 已知坑与对策：
+#   1) 一个 job 里 `--platform amd64,arm64` 并行双架构 → 15~18 分钟处 exit 1（单台 runner
+#      同时跑两份 thin-LTO 链接）。现按架构拆 matrix，各用一台 runner。
+#   2) gha 缓存导出（--cache-to type=gha,mode=max）对这种 giant 层容易在收尾失败，
+#      先不开，等编译通了再单独调。
+#   3) 失败必须能看到日志：每个编译 job 失败时会把 build.log 尾部直接提交回仓库，
+#      不依赖 artifact / 不影响主分支触发。
 #
-# 触发：
-#   · push 到 main（改了 manifest / cmd / config / wizard / app / assets / 本工作流）
-#   · 每日 03:45 CST 检查上游是否发新正式版（同版本 + 同打包工程已出过包则跳过）
-#   · 手动 workflow_dispatch：可选内核通道 / 指定 tag / 强制重出
-#
-# 每次跑完都会把结论写回 status/last-build.json（失败时附 status/last-failure.log），
-# 编译日志也以 artifact 留存。
+# 触发：push main（改包工程）/ 每日 03:45 CST 跟上游正式版 / 手动 dispatch。
 
 on:
   workflow_dispatch:
@@ -108,14 +104,12 @@ jobs:
           DAY="$(TZ=Asia/Shanghai date +%Y%m%d)"
           if [ "$CH" = "stable" ]; then VERSION="$BASE"; else VERSION="${BASE}-${CH}${DAY}"; fi
 
-          # 跳过条件：同版本 Release 已存在 **且** 里面记录的打包工程 commit 与本次 HEAD 相同。
-          # 只改包脚本、不改上游时也会重出一次（否则修完坑拿不到新包）。
           SKIP=false
           if [ "$FORCE" != "true" ] && gh release view "fnos-v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             BODY="$(gh release view "fnos-v${VERSION}" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' || true)"
             if printf '%s' "$BODY" | grep -q "packaging_commit=${GITHUB_SHA}"; then
               SKIP=true
-              echo "fnos-v${VERSION} 已存在且打包工程就是当前 commit，跳过"
+              echo "fnos-v${VERSION} 已存在且打包工程为当前 commit，跳过"
             else
               echo "fnos-v${VERSION} 已存在但打包工程变过，重出并覆盖资产"
             fi
@@ -167,11 +161,11 @@ jobs:
           docker buildx build \
             --platform linux/${{ matrix.arch }} \
             --target bundle \
+            --progress=plain \
             --output type=local,dest=out \
-            --cache-from type=gha,scope=fpk-${{ matrix.arch }} \
-            --cache-to type=gha,mode=max,scope=fpk-${{ matrix.arch }} \
             -f src/Dockerfile src 2>&1 | tee build.log
-          tail -n 20 build.log
+          echo "buildx 退出码：$?"
+          tail -n 30 build.log
           ls -la out
 
       - name: 校验产物架构与界面
@@ -217,14 +211,31 @@ jobs:
           path: payload/*
           retention-days: 7
 
-      - name: 上传编译日志（不论成败）
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log-${{ matrix.arch }}
-          path: build.log
-          if-no-files-found: ignore
-          retention-days: 7
+      - name: 失败时把日志尾部提交回仓库
+        if: failure()
+        run: |
+          set -uo pipefail
+          mkdir -p status
+          F="status/fail-build-${{ matrix.arch }}.log"
+          {
+            echo "run=${GITHUB_RUN_ID} job=build arch=${{ matrix.arch }} at $(date -u +%FT%TZ)"
+            echo '===== build.log 尾部 ====='
+            tail -c 40000 build.log 2>/dev/null || echo '(no build.log)'
+            echo '===== df ====='
+            df -h / 2>/dev/null || true
+            echo '===== docker system df ====='
+            docker system df 2>/dev/null || true
+            echo '===== free ====='
+            free -m 2>/dev/null || true
+          } > "$F"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add "$F"
+          git commit -m "失败日志：build-${{ matrix.arch }}（run ${GITHUB_RUN_NUMBER}）" || true
+          for i in 1 2 3; do
+            git pull --rebase --autostash -q || true
+            git push -q && { echo '日志已推送'; break; } || sleep 5
+          done
 
   package:
     name: 打包 fpk（通用 / x86_64 / arm64）
@@ -396,18 +407,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 取回编译日志
-        if: ${{ needs.build.result != 'success' }}
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          pattern: build-log-*
-          path: logs
-          merge-multiple: true
-
-      - name: 写入 status/last-build.json（失败附日志）
+      - name: 写入 status/last-build.json
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RESOLVE: ${{ needs.resolve.result }}
           BUILD: ${{ needs.build.result }}
           PACKAGE: ${{ needs.package.result }}
@@ -416,7 +417,6 @@ jobs:
           UP_REF: ${{ needs.resolve.outputs.ref }}
           UP_SHA: ${{ needs.resolve.outputs.sha }}
         run: |
-          set -uo pipefail
           mkdir -p status
           {
             printf '{\n'
@@ -433,29 +433,12 @@ jobs:
             printf '  "upstream_sha": "%s"\n' "${UP_SHA}"
             printf '}\n'
           } > status/last-build.json
-
-          rm -f status/last-failure.log
-          if [ "${BUILD}" != "success" ] || [ "${PACKAGE}" != "success" ]; then
-            : > /tmp/failed.log
-            if [ -d logs ]; then cat logs/*.log >> /tmp/failed.log 2>/dev/null || true; fi
-            if [ ! -s /tmp/failed.log ]; then
-              gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
-                --jq '.jobs[] | select(.conclusion=="failure") | .id' > /tmp/failed_ids.txt 2>/dev/null || true
-              while read -r jid; do
-                [ -n "$jid" ] || continue
-                gh run view --job "$jid" --log >> /tmp/failed.log 2>/dev/null || true
-              done < /tmp/failed_ids.txt
-            fi
-            if [ -s /tmp/failed.log ]; then
-              grep -nE "error|Error|ERROR|failed|FAILED|no space|Killed|signal|exit code" /tmp/failed.log | tail -n 60 > status/last-failure.log || true
-              printf '\n===== 日志尾部 =====\n' >> status/last-failure.log
-              tail -c 15000 /tmp/failed.log >> status/last-failure.log || true
-            fi
-          fi
-
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add status/last-build.json
-          if [ -f status/last-failure.log ]; then git add status/last-failure.log; fi
           git commit -m "构建状态：build=${BUILD} package=${PACKAGE}（run ${GITHUB_RUN_NUMBER}）" || echo '无变化'
-          git push || echo '推送失败'
+          for i in 1 2 3; do
+            git pull --rebase --autostash -q || true
+            git push -q && break || sleep 5
+          done
+          true
