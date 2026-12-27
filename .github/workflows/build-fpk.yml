@@ -4,9 +4,12 @@ name: 构建飞牛 fpk
 # glibc 基线 / CPU 基线 / arm64 交叉编译全部和官方发行一致），再打成飞牛 fpk。
 #
 # 触发：
-#   · push 到 main（改了 manifest / cmd / config / wizard / app / assets）
+#   · push 到 main（改了 manifest / cmd / config / wizard / app / assets / 本工作流）
 #   · 每日 03:45 CST 检查上游是否发新正式版（同版本已有 Release 则跳过）
 #   · 手动 workflow_dispatch：可选内核通道 / 指定 tag / 强制重出
+#
+# 每次跑完都会把结论写回 status/last-build.json（失败时附 status/last-failure.log），
+# 方便在仓库里直接看到上次构建到底卡在哪一步。
 
 on:
   workflow_dispatch:
@@ -33,7 +36,7 @@ on:
       - 'wizard/**'
       - 'app/**'
       - 'assets/**'
-      - '.github/workflows/**'
+      - '.github/workflows/build-fpk.yml'
   schedule:
     - cron: '45 19 * * *'
 
@@ -136,6 +139,7 @@ jobs:
           test -d src/desktop-tauri/ui
           test -f src/desktop-tauri/src-tauri/Cargo.lock
           echo "源码就位：$(du -sh src | cut -f1)"
+          head -3 src/desktop-tauri/src-tauri/Cargo.toml
 
       - uses: docker/setup-buildx-action@v3
 
@@ -320,8 +324,8 @@ jobs:
           {
             echo "## Agent2API 飞牛 fnOS 原生包 ${VERSION}"
             echo ''
-            echo "- 上游源码：\`${UPSTREAM_REPO}\` @ \`${REF}\`（通道 ${CHANNEL}）"
-            echo "- 提交 SHA：\`${SHA}\`"
+            echo "- 上游源码：${UPSTREAM_REPO} @ ${REF}（通道 ${CHANNEL}）"
+            echo "- 提交 SHA：${SHA}"
             echo "- 编译：GitHub Actions · docker buildx · rust:1-bookworm（glibc 2.36）· linux/amd64 + linux/arm64"
             echo "- 说明：未修改上游源码；对应源码即上述 tag/SHA"
             echo ''
@@ -329,18 +333,76 @@ jobs:
             echo ''
             echo '| 文件 | 适用 |'
             echo '| --- | --- |'
-            echo "| \`${APP_ID}-${VERSION}-universal.fpk\` | platform=all，包内带双架构内核，安装时自动选核（推荐） |"
-            echo "| \`${APP_ID}-${VERSION}-x86_64.fpk\` | 仅 x86_64 NAS，体积更小 |"
-            echo "| \`${APP_ID}-${VERSION}-arm64.fpk\` | 仅 ARM NAS，体积更小 |"
+            echo "| ${APP_ID}-${VERSION}-universal.fpk | platform=all，包内带双架构内核，安装时自动选核（推荐） |"
+            echo "| ${APP_ID}-${VERSION}-x86_64.fpk | 仅 x86_64 NAS，体积更小 |"
+            echo "| ${APP_ID}-${VERSION}-arm64.fpk | 仅 ARM NAS，体积更小 |"
             echo ''
             echo '### 安装后'
             echo ''
-            echo "1. 打开面板 \`http://<NAS IP>:3065/\`，注册管理员"
+            echo "1. 打开面板 http://<NAS IP>:3065/ ，注册管理员"
             echo '2. 在「网关 Key」页创建一把 Key'
-            echo "3. 客户端 base_url 填 \`http://<NAS IP>:3065/v1\`"
+            echo "3. 客户端 base_url 填 http://<NAS IP>:3065/v1"
             echo ''
             echo '详见仓库 README。'
           } > /tmp/notes.md
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Agent2API ${VERSION}（飞牛 fpk）" --notes-file /tmp/notes.md
           gh release upload "$TAG" dist/* --clobber
           gh release view "$TAG" --json assets --jq '.assets[] | "\(.name)  \(.size) bytes"'
+
+  report:
+    name: 记录构建状态
+    needs: [resolve, build, package]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 写入 status/last-build.json（失败附日志）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESOLVE: ${{ needs.resolve.result }}
+          BUILD: ${{ needs.build.result }}
+          PACKAGE: ${{ needs.package.result }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SKIP: ${{ needs.resolve.outputs.skip }}
+          UP_REF: ${{ needs.resolve.outputs.ref }}
+          UP_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -uo pipefail
+          mkdir -p status
+          {
+            printf '{\n'
+            printf '  "run_id": "%s",\n' "${GITHUB_RUN_ID}"
+            printf '  "run_number": "%s",\n' "${GITHUB_RUN_NUMBER}"
+            printf '  "event": "%s",\n' "${GITHUB_EVENT_NAME}"
+            printf '  "generated_at": "%s",\n' "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %Z')"
+            printf '  "resolve": "%s",\n' "${RESOLVE}"
+            printf '  "build": "%s",\n' "${BUILD}"
+            printf '  "package": "%s",\n' "${PACKAGE}"
+            printf '  "version": "%s",\n' "${VERSION}"
+            printf '  "skip": "%s",\n' "${SKIP}"
+            printf '  "upstream_ref": "%s",\n' "${UP_REF}"
+            printf '  "upstream_sha": "%s"\n' "${UP_SHA}"
+            printf '}\n'
+          } > status/last-build.json
+
+          rm -f status/last-failure.log
+          if [ "${BUILD}" != "success" ] || [ "${PACKAGE}" != "success" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion=="failure") | .id' > /tmp/failed_ids.txt 2>/dev/null || true
+            : > /tmp/failed.log
+            while read -r jid; do
+              [ -n "$jid" ] || continue
+              gh run view --job "$jid" --log >> /tmp/failed.log 2>/dev/null || true
+            done < /tmp/failed_ids.txt
+            if [ -s /tmp/failed.log ]; then
+              tail -c 20000 /tmp/failed.log > status/last-failure.log || true
+            fi
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add status/last-build.json
+          if [ -f status/last-failure.log ]; then git add status/last-failure.log; fi
+          git commit -m "构建状态：build=${BUILD} package=${PACKAGE}（run ${GITHUB_RUN_NUMBER}）" || echo '无变化'
+          git push || echo '推送失败'

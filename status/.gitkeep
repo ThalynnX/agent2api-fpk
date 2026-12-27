@@ -1,0 +1,3 @@
+# 构建状态（由工作流自动写入，不用手工改）
+status/last-build.json
+status/last-failure.log
