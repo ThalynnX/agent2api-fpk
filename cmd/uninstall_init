@@ -1,0 +1,9 @@
+#!/bin/bash
+# 卸载前：停掉进程（应用中心会先停应用，这里只是兜底）
+set -u
+VAR_DIR="${TRIM_PKGVAR:-}"
+if [ -n "$VAR_DIR" ] && [ -f "${VAR_DIR}/agent2api.pid" ]; then
+    pid="$(head -n 1 "${VAR_DIR}/agent2api.pid" | tr -d '[:space:]')"
+    if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; fi
+fi
+exit 0

@@ -1,0 +1,5 @@
+#!/bin/bash
+# 升级回调：复用安装逻辑（备份旧内核 → 选新内核 → 自检 → 清单），配置与数据全部保留。
+set -u
+DIR="$(cd "$(dirname "$0")" && pwd)"
+exec /bin/bash "${DIR}/install_callback"

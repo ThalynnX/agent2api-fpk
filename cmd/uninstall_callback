@@ -1,0 +1,7 @@
+#!/bin/bash
+# 卸载后：保留 var（数据、日志、内核回滚点）与 etc（配置），方便重装恢复。
+set -u
+LOG_DIR="${TRIM_PKGVAR:-/tmp}/logs"
+mkdir -p "$LOG_DIR" 2>/dev/null || true
+echo "$(date '+%F %T') - 已卸载 Agent2API，数据目录保留在 ${TRIM_PKGVAR:-未知}" >> "${LOG_DIR}/install.log" 2>/dev/null || true
+exit 0

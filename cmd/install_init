@@ -1,0 +1,14 @@
+#!/bin/bash
+# 安装前检查：确认机型架构在包内支持范围内
+set -u
+
+ARCH="${TRIM_SYS_ARCH:-$(uname -m)}"
+case "$ARCH" in
+    x86_64|amd64|x64|aarch64|arm64)
+        exit 0
+        ;;
+    *)
+        printf '不支持的 CPU 架构：%s（本包支持 x86_64 与 arm64）\n' "$ARCH" > "${TRIM_TEMP_LOGFILE:-/tmp/agent2api-install.log}"
+        exit 1
+        ;;
+esac

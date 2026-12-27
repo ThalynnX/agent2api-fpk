@@ -1,0 +1,3 @@
+#!/bin/bash
+# 升级前：无需额外动作（旧内核由 install_callback 自动备份到 rollback）
+exit 0

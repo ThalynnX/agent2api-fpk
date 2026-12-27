@@ -1,0 +1,178 @@
+#!/bin/bash
+# Agent2API 安装回调：目录准备、配置生成、按 CPU 架构选内核、启动自检（失败自动回滚）
+# 多内核适配的核心就在这里：包内同时携带 amd64 / arm64 内核，按 TRIM_SYS_ARCH 选型，
+# 并把上一版内核留在 var/rollback 下，自检不过时自动回退。
+set -u
+
+APP_DIR="${TRIM_APPDEST:?缺少 TRIM_APPDEST}"
+VAR_DIR="${TRIM_PKGVAR:?缺少 TRIM_PKGVAR}"
+ETC_DIR="${TRIM_PKGETC:?缺少 TRIM_PKGETC}"
+HOME_DIR="${TRIM_PKGHOME:-${VAR_DIR}/home}"
+USER_NAME="${TRIM_USERNAME:-agent2api}"
+GROUP_NAME="${TRIM_GROUPNAME:-$USER_NAME}"
+
+PKG_DIR="${APP_DIR}/agent2api"
+UI_DIR="${PKG_DIR}/webui"
+LOG_DIR="${VAR_DIR}/logs"
+DATA_DIR="${VAR_DIR}/data"
+SEL_DIR="${VAR_DIR}/selected"
+SEL_BIN="${SEL_DIR}/agent2api-server"
+ROLLBACK_DIR="${VAR_DIR}/rollback"
+ENV_FILE="${ETC_DIR}/agent2api.env"
+KERNEL_CONF="${VAR_DIR}/kernel.conf"
+LOG_FILE="${LOG_DIR}/install.log"
+PORT_DEFAULT=3065
+
+mkdir -p "$LOG_DIR" "$DATA_DIR" "$SEL_DIR" "$ROLLBACK_DIR" "$HOME_DIR" 2>/dev/null
+
+log() { echo "$(date '+%F %T') - $*" >> "$LOG_FILE" 2>/dev/null; }
+fail() {
+    printf '%s\n' "$*" > "${TRIM_TEMP_LOGFILE:-$LOG_FILE}" 2>/dev/null
+    log "ERROR: $*"
+    exit 1
+}
+
+sanitize() { printf '%s' "${1:-}" | tr -d '\r' | tr -d '\n' | tr -d '\000'; }
+bool01() { case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" in 1|true|yes|on) printf 1 ;; *) printf 0 ;; esac; }
+env_val() {
+    # 单引号包裹并把内部单引号转义，保证写入后仍能被 shell 安全解析
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+arch_tag() {
+    case "${TRIM_SYS_ARCH:-$(uname -m)}" in
+        x86_64|amd64|x64) printf 'amd64' ;;
+        aarch64|arm64)    printf 'arm64' ;;
+        *)                printf ''      ;;
+    esac
+}
+
+port_free() { ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+smoke_test() {
+    # $1=内核可执行文件 $2=标签
+    local bin="$1" tag="$2" port="" home log pid i ok=1
+    for p in $(seq 39321 39380); do
+        if port_free "$p"; then port="$p"; break; fi
+    done
+    [ -n "$port" ] || { log "自检跳过：无空闲端口"; return 0; }
+
+    home="$(mktemp -d "${VAR_DIR}/smoke.XXXXXX")" || return 1
+    log="${LOG_DIR}/smoke-${tag}.log"
+    : > "$log"
+    AGENT2API_HOST=127.0.0.1 \
+    AGENT2API_PROXY_PORT="$port" \
+    AGENT2API_PROXY_HOME="$home" \
+    AGENT2API_UI_DIR="$UI_DIR" \
+    AGENT2API_SELF_UPDATE=0 \
+    AGENT2API_CAPTCHA_ENABLED=0 \
+    HOME="$home" \
+    TZ="${TRIM_SYS_TIMEZONE:-Asia/Shanghai}" \
+    "$bin" >> "$log" 2>&1 &
+    pid=$!
+
+    for i in $(seq 1 60); do
+        if port_busy "$port"; then ok=0; break; fi
+        if ! kill -0 "$pid" 2>/dev/null; then ok=1; break; fi
+        sleep 0.5
+    done
+    kill -TERM "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    rm -rf "$home"
+
+    if [ "$ok" -ne 0 ]; then
+        log "自检失败（${tag}）：进程未能监听端口，日志尾部如下"
+        tail -n 20 "$log" 2>/dev/null | while IFS= read -r line; do log "  | $line"; done
+    else
+        log "自检通过（${tag}）"
+    fi
+    return "$ok"
+}
+
+# ── 1. 目录与权限 ─────────────────────────────
+for d in "$VAR_DIR" "$ETC_DIR" "$HOME_DIR" "$DATA_DIR" "$LOG_DIR" "$SEL_DIR" "$ROLLBACK_DIR"; do
+    mkdir -p "$d" 2>/dev/null || true
+done
+chown -R "${USER_NAME}:${GROUP_NAME}" "$VAR_DIR" "$HOME_DIR" 2>/dev/null || true
+chmod 0750 "$DATA_DIR" 2>/dev/null || true
+
+# ── 2. 运行配置（首次安装生成，重装/升级保留原配置）──
+if [ ! -f "$ENV_FILE" ]; then
+    ADMIN_USER="$(sanitize "${wizard_admin_user:-}")"
+    ADMIN_PASSWORD="$(sanitize "${wizard_admin_password:-}")"
+    CAPTCHA="$(bool01 "$(sanitize "${wizard_captcha:-true}")")"
+    SELF_UPDATE="$(bool01 "$(sanitize "${wizard_self_update:-false}")")"
+    TZONE="$(sanitize "${wizard_timezone:-${TRIM_SYS_TIMEZONE:-Asia/Shanghai}}")"
+    [ -n "$TZONE" ] || TZONE=Asia/Shanghai
+    tmp="${ENV_FILE}.new"
+    {
+        echo '# Agent2API 运行配置 —— 由飞牛应用向导生成，可手工编辑，改完重启应用生效'
+        echo "AGENT2API_HOST=0.0.0.0"
+        echo "AGENT2API_PROXY_PORT=${PORT_DEFAULT}"
+        echo "AGENT2API_PROXY_HOME=$(env_val "$DATA_DIR")"
+        echo "AGENT2API_UI_DIR=$(env_val "$UI_DIR")"
+        echo "AGENT2API_SELF_UPDATE=${SELF_UPDATE}"
+        echo "AGENT2API_CAPTCHA_ENABLED=${CAPTCHA}"
+        echo "TZ=$(env_val "$TZONE")"
+        if [ -n "$ADMIN_USER" ]; then echo "AGENT2API_ADMIN_USER=$(env_val "$ADMIN_USER")"; fi
+        if [ -n "$ADMIN_PASSWORD" ]; then echo "AGENT2API_ADMIN_PASSWORD=$(env_val "$ADMIN_PASSWORD")"; fi
+    } > "$tmp" || fail "写入配置失败：$tmp"
+    mv -f "$tmp" "$ENV_FILE"
+    chmod 0640 "$ENV_FILE" 2>/dev/null || true
+    chown "root:${GROUP_NAME}" "$ENV_FILE" 2>/dev/null || true
+    log "已生成运行配置 $ENV_FILE"
+else
+    log "保留已有运行配置 $ENV_FILE"
+fi
+
+# ── 3. 选内核（包内双架构 → 本机架构）──────────
+ARCH="$(arch_tag)"
+[ -n "$ARCH" ] || fail "不支持的 CPU 架构：${TRIM_SYS_ARCH:-$(uname -m)}"
+
+PKG_BIN="${PKG_DIR}/bin/${ARCH}/agent2api-server"
+if [ ! -f "$PKG_BIN" ]; then
+    fail "包内缺少 ${ARCH} 架构的内核二进制，请改用对应架构的安装包（x86_64 / arm64）"
+fi
+chmod 0755 "$PKG_BIN" 2>/dev/null || true
+[ -x "$PKG_BIN" ] || fail "内核二进制不可执行：${PKG_BIN}"
+
+if [ -f "$SEL_BIN" ]; then
+    cp -f "$SEL_BIN" "${ROLLBACK_DIR}/agent2api-server.$(date +%Y%m%d%H%M%S)" 2>/dev/null || true
+    log "已备份上一版内核到 ${ROLLBACK_DIR}"
+fi
+cp -f "$PKG_BIN" "$SEL_BIN" || fail "复制内核失败：$SEL_BIN"
+chmod 0755 "$SEL_BIN"
+chown "${USER_NAME}:${GROUP_NAME}" "$SEL_BIN" 2>/dev/null || true
+ls -1t "${ROLLBACK_DIR}"/agent2api-server.* 2>/dev/null | tail -n +3 | xargs -r rm -f 2>/dev/null
+
+# ── 4. 启动自检 + 失败回滚 ───────────────────
+STATUS="ok"
+if ! smoke_test "$SEL_BIN" "${ARCH}"; then
+    ROLLBACK_BIN="$(ls -1t "${ROLLBACK_DIR}"/agent2api-server.* 2>/dev/null | head -n 1)"
+    if [ -n "$ROLLBACK_BIN" ] && smoke_test "$ROLLBACK_BIN" "rollback"; then
+        cp -f "$ROLLBACK_BIN" "$SEL_BIN"
+        STATUS="rollback"
+        log "新内核自检未通过，已自动回退到上一版内核：$ROLLBACK_BIN"
+    else
+        fail "内核自检未通过：本机 CPU（${ARCH}）无法运行包内核，安装已终止。详情见 ${LOG_DIR}/smoke-${ARCH}.log"
+    fi
+fi
+
+# ── 5. 内核清单 ──────────────────────────────
+UPSTREAM_REF="$(sed -n 's/^upstream_ref=//p' "${PKG_DIR}/BUILD-INFO" 2>/dev/null | head -n 1)"
+PKG_VER="$(sed -n 's/^package_version=//p' "${PKG_DIR}/BUILD-INFO" 2>/dev/null | head -n 1)"
+{
+    echo "ARCH=${ARCH}"
+    echo "BINARY=${SEL_BIN}"
+    echo "STATUS=${STATUS}"
+    echo "APP_VER=$(sanitize "${TRIM_APPVER:-}")"
+    echo "PKG_VER=$(sanitize "$PKG_VER")"
+    echo "UPSTREAM_REF=$(sanitize "$UPSTREAM_REF")"
+    echo "INSTALLED_AT=$(date '+%Y-%m-%d %H:%M:%S %z')"
+} > "$KERNEL_CONF"
+chmod 0644 "$KERNEL_CONF"
+chown "${USER_NAME}:${GROUP_NAME}" "$KERNEL_CONF" 2>/dev/null || true
+
+log "安装完成：架构=${ARCH} 内核状态=${STATUS} 上游=${UPSTREAM_REF}"
+exit 0

@@ -1,0 +1,62 @@
+#!/bin/bash
+# 配置回调：把向导里的值写回运行配置并重启服务
+set -u
+
+ETC_DIR="${TRIM_PKGETC:?缺少 TRIM_PKGETC}"
+VAR_DIR="${TRIM_PKGVAR:?缺少 TRIM_PKGVAR}"
+ENV_FILE="${ETC_DIR}/agent2api.env"
+LOG_DIR="${VAR_DIR}/logs"
+LOG_FILE="${LOG_DIR}/install.log"
+GROUP_NAME="${TRIM_GROUPNAME:-agent2api}"
+
+mkdir -p "$LOG_DIR" 2>/dev/null || true
+log() { echo "$(date '+%F %T') - $*" >> "$LOG_FILE" 2>/dev/null; }
+
+sanitize() { printf '%s' "${1:-}" | tr -d '\r' | tr -d '\n' | tr -d '\000'; }
+bool01() { case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" in 1|true|yes|on) printf 1 ;; *) printf 0 ;; esac; }
+
+[ -f "$ENV_FILE" ] || printf '# Agent2API 运行配置\n' > "$ENV_FILE"
+
+set_env() {
+    # 重写整行，避免 sed 分隔符被值内的字符干扰
+    local key="$1" val="$2" esc tmp
+    esc="$(printf '%s' "$val" | sed "s/'/'\\\\''/g")"
+    tmp="${ENV_FILE}.new"
+    grep -v "^${key}=" "$ENV_FILE" > "$tmp" 2>/dev/null || : > "$tmp"
+    printf "%s='%s'\n" "$key" "$esc" >> "$tmp"
+    mv -f "$tmp" "$ENV_FILE"
+}
+
+if [ -n "$(sanitize "${wizard_admin_user:-}")" ]; then
+    set_env AGENT2API_ADMIN_USER "$(sanitize "$wizard_admin_user")"
+    log '已更新管理员账号'
+fi
+if [ -n "$(sanitize "${wizard_admin_password:-}")" ]; then
+    set_env AGENT2API_ADMIN_PASSWORD "$(sanitize "$wizard_admin_password")"
+    log '已更新管理员密码（写在仅 root 与应用组可读的配置文件里）'
+fi
+if [ -n "${wizard_captcha:-}" ]; then
+    set_env AGENT2API_CAPTCHA_ENABLED "$(bool01 "$(sanitize "$wizard_captcha")")"
+    log "登录人机验证=$(bool01 "$(sanitize "$wizard_captcha")")"
+fi
+if [ -n "${wizard_self_update:-}" ]; then
+    set_env AGENT2API_SELF_UPDATE "$(bool01 "$(sanitize "$wizard_self_update")")"
+    log "面板一键更新=$(bool01 "$(sanitize "$wizard_self_update")")"
+fi
+if [ -n "$(sanitize "${wizard_timezone:-}")" ]; then
+    set_env TZ "$(sanitize "$wizard_timezone")"
+    log "时区=$(sanitize "$wizard_timezone")"
+fi
+
+chmod 0640 "$ENV_FILE" 2>/dev/null || true
+chown "root:${GROUP_NAME}" "$ENV_FILE" 2>/dev/null || true
+
+MAIN="$(cd "$(dirname "$0")" && pwd)/main"
+bash "$MAIN" stop >/dev/null 2>&1 || true
+sleep 1
+if ! bash "$MAIN" start; then
+    printf '配置已保存，但服务重启失败，请在应用日志中查看原因\n' > "${TRIM_TEMP_LOGFILE:-$LOG_FILE}" 2>/dev/null
+    exit 1
+fi
+
+exit 0
