@@ -1,34 +1,9 @@
 name: 构建飞牛 fpk
 
-# 从上游 Agent2API 最新源码在 Actions 上原生编译（复用上游 Dockerfile 的 bundle 阶段，
-# glibc 基线 / CPU 基线 / 交叉工具链全部和官方发行一致），再打成飞牛 fpk。
-#
-# 已知坑与对策：
-#   1) 一个 job 里 `--platform amd64,arm64` 并行双架构 → 15~18 分钟处 exit 1（单台 runner
-#      同时跑两份 thin-LTO 链接）。现按架构拆 matrix，各用一台 runner。
-#   2) gha 缓存导出（--cache-to type=gha,mode=max）对这种 giant 层容易在收尾失败，
-#      先不开，等编译通了再单独调。
-#   3) 失败必须能看到日志：每个编译 job 失败时会把 build.log 尾部直接提交回仓库，
-#      不依赖 artifact / 不影响主分支触发。
-#
-# 触发：push main（改包工程）/ 每日 03:45 CST 跟上游正式版 / 手动 dispatch。
+# 从上游 Agent2API 源码在 Actions 原生编译（不再用 docker buildx），失败时把编译日志提交回仓库。
 
 on:
   workflow_dispatch:
-    inputs:
-      kernel:
-        description: '内核通道：auto=上游最新正式版，stable=最新正式版，edge=main 最新提交'
-        type: choice
-        options: ['auto', 'stable', 'edge']
-        default: auto
-      upstream_ref:
-        description: '手动指定上游 tag 或分支（留空按内核通道自动选）'
-        required: false
-        default: ''
-      force:
-        description: '同版本 Release 已存在时强制重新出包'
-        type: boolean
-        default: false
   push:
     branches: [main]
     paths:
@@ -51,256 +26,170 @@ concurrency:
 
 env:
   UPSTREAM_REPO: aimod-cc/Agent2API
+  UPSTREAM_REF: v3.7.7
+  UPSTREAM_SHA: ea45a84f8f46a11a1811a8cfd66745136d0041ec
   APP_ID: com.thalynnx.agent2api
+  VERSION: 3.7.7
 
 jobs:
-  resolve:
-    name: 解析上游内核
-    runs-on: ubuntu-latest
-    outputs:
-      ref: ${{ steps.pick.outputs.ref }}
-      sha: ${{ steps.pick.outputs.sha }}
-      channel: ${{ steps.pick.outputs.channel }}
-      base_version: ${{ steps.pick.outputs.base_version }}
-      version: ${{ steps.pick.outputs.version }}
-      skip: ${{ steps.pick.outputs.skip }}
-    steps:
-      - name: 选择内核并判断是否需要出包
-        id: pick
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IN_KERNEL: ${{ github.event.inputs.kernel }}
-          IN_REF: ${{ github.event.inputs.upstream_ref }}
-          IN_FORCE: ${{ github.event.inputs.force }}
-        run: |
-          set -euo pipefail
-          CH="${IN_KERNEL:-auto}"
-          MANUAL="${IN_REF:-}"
-          FORCE="${IN_FORCE:-false}"
-
-          if [ -n "$MANUAL" ]; then
-            REF="$MANUAL"; CH="manual"
-          elif [ "$CH" = "edge" ]; then
-            REF="main"
-          else
-            REF="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
-            if [ -z "$REF" ]; then
-              REF="main"; CH="edge"
-            elif [ "$CH" != "stable" ]; then
-              CH="stable"
-            fi
-          fi
-
-          SHA="$(gh api "repos/${UPSTREAM_REPO}/commits/${REF}" --jq '.sha')"
-          echo "上游 ${UPSTREAM_REPO}：${REF}（${SHA}），通道 ${CH}"
-
-          BASE=""
-          case "$REF" in v[0-9]*) BASE="${REF#v}" ;; esac
-          if [ -z "$BASE" ]; then
-            BASE="$(curl -fsSL "https://raw.githubusercontent.com/${UPSTREAM_REPO}/${SHA}/desktop-tauri/src-tauri/Cargo.toml" | grep -m1 '^version' | sed -E 's/.*"(.*)".*/\1/')"
-          fi
-          [ -n "$BASE" ] || { echo '无法解析上游版本号'; exit 1; }
-
-          DAY="$(TZ=Asia/Shanghai date +%Y%m%d)"
-          if [ "$CH" = "stable" ]; then VERSION="$BASE"; else VERSION="${BASE}-${CH}${DAY}"; fi
-
-          SKIP=false
-          if [ "$FORCE" != "true" ] && gh release view "fnos-v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            BODY="$(gh release view "fnos-v${VERSION}" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' || true)"
-            if printf '%s' "$BODY" | grep -q "packaging_commit=${GITHUB_SHA}"; then
-              SKIP=true
-              echo "fnos-v${VERSION} 已存在且打包工程为当前 commit，跳过"
-            else
-              echo "fnos-v${VERSION} 已存在但打包工程变过，重出并覆盖资产"
-            fi
-          fi
-
-          {
-            echo "ref=$REF"
-            echo "sha=$SHA"
-            echo "channel=$CH"
-            echo "base_version=$BASE"
-            echo "version=$VERSION"
-            echo "skip=$SKIP"
-          } >> "$GITHUB_OUTPUT"
-
   build:
     name: 编译内核（${{ matrix.arch }}）
-    needs: resolve
-    if: ${{ needs.resolve.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
 
       - name: 拉取上游源码
-        env:
-          SHA: ${{ needs.resolve.outputs.sha }}
         run: |
           set -euo pipefail
           mkdir -p src
           curl -fsSL --retry 5 --retry-delay 5 \
-            "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${SHA}" -o /tmp/src.tar.gz
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${UPSTREAM_SHA}" -o /tmp/src.tar.gz
           tar -xzf /tmp/src.tar.gz -C src --strip-components=1
-          test -f src/Dockerfile
-          test -d src/desktop-tauri/ui
           test -f src/desktop-tauri/src-tauri/Cargo.lock
+          test -d src/desktop-tauri/ui
           echo "源码就位：$(du -sh src | cut -f1)"
+
+      - name: 安装 Rust 与交叉工具链
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          . "$HOME/.cargo/env"
+          rustup target add ${{ matrix.target }}
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          fi
+          rustc -V
+          cargo -V
+
+      - name: 编译（cargo，原生/交叉）
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd src/desktop-tauri/src-tauri
           df -h /
           free -m
-
-      - uses: docker/setup-buildx-action@v3
-
-      - name: 编译 ${{ matrix.arch }} 内核（上游 Dockerfile 的 bundle 阶段）
-        run: |
-          set -o pipefail
-          docker buildx build \
-            --platform linux/${{ matrix.arch }} \
-            --target bundle \
-            --progress=plain \
-            --output type=local,dest=out \
-            -f src/Dockerfile src 2>&1 | tee build.log
-          echo "buildx 退出码：$?"
-          tail -n 30 build.log
-          ls -la out
-
-      - name: 校验产物架构与界面
-        run: |
-          set -euo pipefail
-          file out/agent2api-server
-          readelf -h out/agent2api-server | grep -E 'Class|Machine'
-          test -f out/ui/index.html
-          du -h out/agent2api-server
-
-      - name: 归档内核与面板资源
-        env:
-          REF: ${{ needs.resolve.outputs.ref }}
-          SHA: ${{ needs.resolve.outputs.sha }}
-          CHANNEL: ${{ needs.resolve.outputs.channel }}
-          VERSION: ${{ needs.resolve.outputs.version }}
-          BASE: ${{ needs.resolve.outputs.base_version }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          mkdir -p payload
-          install -m 0755 out/agent2api-server "payload/agent2api-server-${ARCH}"
-          if [ "$ARCH" = "amd64" ]; then
-            tar -czf payload/ui.tar.gz -C out ui
-          fi
-          {
-            echo "upstream_repo=${UPSTREAM_REPO}"
-            echo "upstream_ref=${REF}"
-            echo "upstream_sha=${SHA}"
-            echo "channel=${CHANNEL}"
-            echo "base_version=${BASE}"
-            echo "package_version=${VERSION}"
-            echo "built_at=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %Z')"
-            echo "built_on=GitHub Actions / ubuntu-latest / docker buildx (rust:1-bookworm, glibc 2.36)"
-            echo "targets=linux/amd64,linux/arm64"
-          } > payload/BUILD-INFO
-          ls -la payload
+          cargo build --locked --release -p agent2api-server --target ${{ matrix.target }} \
+            2>&1 | tee "$GITHUB_WORKSPACE/build-${{ matrix.arch }}.log"
+          BIN="target/${{ matrix.target }}/release/agent2api-server"
+          ls -lh "$BIN"
+          file "$BIN"
+          readelf -h "$BIN" | grep -E 'Class|Machine'
+          mkdir -p "$GITHUB_WORKSPACE/payload"
+          install -m 0755 "$BIN" "$GITHUB_WORKSPACE/payload/agent2api-server-${{ matrix.arch }}"
+          du -h "$GITHUB_WORKSPACE/payload/agent2api-server-${{ matrix.arch }}"
 
       - name: 上传内核产物
         uses: actions/upload-artifact@v4
         with:
           name: payload-${{ matrix.arch }}
           path: payload/*
-          retention-days: 7
 
-      - name: 失败时把日志尾部提交回仓库
+      - name: 上传编译日志
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-${{ matrix.arch }}
+          path: build-${{ matrix.arch }}.log
+
+      - name: 失败时把日志提交回仓库
         if: failure()
         run: |
           set -uo pipefail
           mkdir -p status
-          F="status/fail-build-${{ matrix.arch }}.log"
+          F="status/fail-${{ matrix.arch }}.log"
           {
-            echo "run=${GITHUB_RUN_ID} job=build arch=${{ matrix.arch }} at $(date -u +%FT%TZ)"
-            echo '===== build.log 尾部 ====='
-            tail -c 40000 build.log 2>/dev/null || echo '(no build.log)'
-            echo '===== df ====='
-            df -h / 2>/dev/null || true
-            echo '===== docker system df ====='
-            docker system df 2>/dev/null || true
-            echo '===== free ====='
-            free -m 2>/dev/null || true
+            echo "run=${GITHUB_RUN_ID} arch=${{ matrix.arch }} at $(date -u +%FT%TZ)"
+            echo '===== 日志尾部（最多 200KB）====='
+            tail -c 200000 "build-${{ matrix.arch }}.log" 2>/dev/null || echo '(无日志)'
           } > "$F"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add "$F"
-          git commit -m "失败日志：build-${{ matrix.arch }}（run ${GITHUB_RUN_NUMBER}）" || true
+          git add -f "$F"
+          git commit -m "失败日志：${{ matrix.arch }}（run ${GITHUB_RUN_NUMBER}）" || true
           for i in 1 2 3; do
             git pull --rebase --autostash -q || true
             git push -q && { echo '日志已推送'; break; } || sleep 5
           done
+          true
 
   package:
-    name: 打包 fpk（通用 / x86_64 / arm64）
-    needs: [resolve, build]
-    if: ${{ needs.resolve.outputs.skip != 'true' }}
+    name: 打包 fpk
+    needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
-      - name: 取回两个架构的内核
+      - name: 取回两个架构内核
         uses: actions/download-artifact@v4
         with:
           pattern: payload-*
           path: payload
           merge-multiple: true
 
-      - name: 准备 fnpack
+      - name: 拉取上游面板资源
         run: |
           set -euo pipefail
-          ls -la payload
-          for i in 1 2 3 4 5; do
-            if curl -sfL --connect-timeout 20 --max-time 300 \
-              "https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64" -o /tmp/fnpack; then
-              break
-            fi
-            echo "第 $i 次下载失败，重试"; sleep 5
-          done
-          test -s /tmp/fnpack
-          sudo install -m 0755 /tmp/fnpack /usr/local/bin/fnpack
-          fnpack --help | head -20
+          mkdir -p src
+          curl -fsSL --retry 5 \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${UPSTREAM_SHA}" -o /tmp/src.tar.gz
+          tar -xzf /tmp/src.tar.gz -C src --strip-components=1
+          test -d src/desktop-tauri/ui
 
-      - name: 生成图标（SVG → 64 / 256 PNG）
+      - name: 准备 fnpack 与图标工具
         run: |
           set -euo pipefail
+          curl -sfL --retry 5 -o /tmp/fnpack "https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64"
+          sudo install -m 0755 /tmp/fnpack /usr/local/bin/fnpack
+          fnpack --help | head -5
           sudo apt-get update -qq
           sudo apt-get install -y -qq librsvg2-bin
           mkdir -p icons app/ui/images
-          rsvg-convert -w 64 -h 64 -o icons/ICON.PNG assets/icon.svg
+          rsvg-convert -w 64  -h 64  -o icons/ICON.PNG     assets/icon.svg
           rsvg-convert -w 256 -h 256 -o icons/ICON_256.PNG assets/icon.svg
-          cp icons/ICON.PNG app/ui/images/icon-64.png
+          cp icons/ICON.PNG     app/ui/images/icon-64.png
           cp icons/ICON_256.PNG app/ui/images/icon-256.png
-          file icons/ICON.PNG icons/ICON_256.PNG
 
-      - name: 组装应用目录（双架构内核 + 面板静态资源）
+      - name: 组装应用目录
         run: |
           set -euo pipefail
           mkdir -p app/agent2api/bin/amd64 app/agent2api/bin/arm64 app/agent2api/webui
           install -m 0755 payload/agent2api-server-amd64 app/agent2api/bin/amd64/agent2api-server
           install -m 0755 payload/agent2api-server-arm64 app/agent2api/bin/arm64/agent2api-server
-          tar -xzf payload/ui.tar.gz -C app/agent2api/webui --strip-components=1
-          cp payload/BUILD-INFO app/agent2api/BUILD-INFO
+          cp -a src/desktop-tauri/ui/. app/agent2api/webui/
           test -f app/agent2api/webui/index.html
           test -f app/ui/config
+          printf 'upstream_repo=%s\nupstream_ref=%s\nupstream_sha=%s\nbase_version=%s\npackage_version=%s\nbuilt_at=%s\nbuilt_on=%s\ntargets=%s\n' \
+            "$UPSTREAM_REPO" "$UPSTREAM_REF" "$UPSTREAM_SHA" "$VERSION" "$VERSION" \
+            "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %Z')" \
+            "GitHub Actions / ubuntu-latest / cargo (LTO off)" \
+            "linux/amd64,linux/arm64" > app/agent2api/BUILD-INFO
           du -sh app/agent2api/bin app/agent2api/webui
 
       - name: 打包三个变体
-        env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-          REF: ${{ needs.resolve.outputs.ref }}
-          SHA: ${{ needs.resolve.outputs.sha }}
         run: |
           set -euo pipefail
-          SHORT="${SHA:0:7}"
-          CHANGELOG="由 GitHub Actions 自动构建：上游 ${REF}（${SHORT}），原生单二进制，安装时按 CPU 架构自动选内核，并保留上一版内核可回滚。"
+          SHORT="${UPSTREAM_SHA:0:7}"
+          CHANGELOG="构建：上游 ${UPSTREAM_REF}（${SHORT}），原生单二进制，安装时按 CPU 架构自动选内核，并保留上一版内核可回滚。"
           mkdir -p dist
           for V in universal x86_64 arm64; do
             S="stage-${V}"
@@ -320,14 +209,11 @@ jobs:
             esac
             ( cd "$S" && fnpack build --nosign )
             cp "${S}/${APP_ID}.fpk" "dist/${APP_ID}-${VERSION}-${V}.fpk"
-            echo "已生成 dist/${APP_ID}-${VERSION}-${V}.fpk（$(du -h "dist/${APP_ID}-${VERSION}-${V}.fpk" | cut -f1)）"
           done
-          ( cd dist && sha256sum *.fpk > sha256sums.txt )
+          ( cd dist && sha256sum *.fpk | tee sha256sums.txt )
           ls -la dist
 
-      - name: 校验包结构与二进制架构
-        env:
-          VERSION: ${{ needs.resolve.outputs.version }}
+      - name: 校验包结构
         run: |
           set -euo pipefail
           for f in dist/*.fpk; do
@@ -337,62 +223,41 @@ jobs:
             for need in manifest app.tgz ICON.PNG ICON_256.PNG; do
               test -f "$T/$need" || { echo "缺少 $need"; exit 1; }
             done
-            for d in cmd config wizard; do
-              test -d "$T/$d" || { echo "缺少 $d/"; exit 1; }
-            done
-            test -x "$T/cmd/main" || { echo 'cmd/main 缺可执行权限'; exit 1; }
-            mkdir -p "$T/x"
-            tar -xzf "$T/app.tgz" -C "$T/x"
+            for d in cmd config wizard; do test -d "$T/$d" || { echo "缺少 $d/"; exit 1; }; done
+            test -x "$T/cmd/main"
+            mkdir -p "$T/x"; tar -xzf "$T/app.tgz" -C "$T/x"
             test -f "$T/x/ui/config"
             test -f "$T/x/agent2api/BUILD-INFO"
-            grep -q "^version=${VERSION}$" "$T/manifest" || { echo 'manifest 版本号不对'; exit 1; }
+            grep -q "^version=${VERSION}$" "$T/manifest"
             for b in "$T/x/agent2api/bin/"*/agent2api-server; do
-              arch="$(basename "$(dirname "$b")")"
-              test -x "$b" || { echo "$arch 内核缺可执行权限"; exit 1; }
-              echo "  $arch: $(readelf -h "$b" | awk '/Machine:/{print $2, $3}')"
+              echo "  $(basename "$(dirname "$b")"): $(readelf -h "$b" | awk '/Machine:/{print $2, $3}')"
             done
-            echo "  面板资源：$(find "$T/x/agent2api/webui" -type f | wc -l) 个文件"
             rm -rf "$T"
           done
 
       - name: 发布到 Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.resolve.outputs.version }}
-          REF: ${{ needs.resolve.outputs.ref }}
-          SHA: ${{ needs.resolve.outputs.sha }}
-          CHANNEL: ${{ needs.resolve.outputs.channel }}
         run: |
           set -euo pipefail
           TAG="fnos-v${VERSION}"
           {
             echo "## Agent2API 飞牛 fnOS 原生包 ${VERSION}"
-            echo ''
-            echo "- 上游源码：${UPSTREAM_REPO} @ ${REF}（通道 ${CHANNEL}）"
-            echo "- 提交 SHA：${SHA}"
-            echo "- 打包工程：ThalynnX/agent2api-fpk @ ${GITHUB_SHA}"
-            echo "- 编译：GitHub Actions · docker buildx · rust:1-bookworm（glibc 2.36）· linux/amd64 + linux/arm64"
-            echo "- 说明：未修改上游源码；对应源码即上述 tag/SHA"
-            echo ''
+            echo ""
+            echo "- 上游源码：${UPSTREAM_REPO} @ ${UPSTREAM_REF}（${UPSTREAM_SHA}）"
+            echo "- 打包工程：${GITHUB_REPOSITORY} @ ${GITHUB_SHA}"
+            echo "- 编译：GitHub Actions · cargo · linux/amd64 + linux/arm64"
+            echo ""
+            echo "### 下载哪个"
+            echo ""
+            echo "| 文件 | 适用 |"
+            echo "| --- | --- |"
+            echo "| ${APP_ID}-${VERSION}-universal.fpk | 双架构内核，安装时自动选核（推荐） |"
+            echo "| ${APP_ID}-${VERSION}-x86_64.fpk | 仅 x86_64 NAS |"
+            echo "| ${APP_ID}-${VERSION}-arm64.fpk | 仅 ARM NAS |"
+            echo ""
+            echo "升级：在飞牛应用中心直接安装新版 fpk（数据保留、旧内核自动备份）。"
             echo "packaging_commit=${GITHUB_SHA}"
-            echo ''
-            echo '### 下载哪个'
-            echo ''
-            echo '| 文件 | 适用 |'
-            echo '| --- | --- |'
-            echo "| ${APP_ID}-${VERSION}-universal.fpk | platform=all，包内带双架构内核，安装时自动选核（推荐） |"
-            echo "| ${APP_ID}-${VERSION}-x86_64.fpk | 仅 x86_64 NAS，体积更小 |"
-            echo "| ${APP_ID}-${VERSION}-arm64.fpk | 仅 ARM NAS，体积更小 |"
-            echo ''
-            echo '### 安装后'
-            echo ''
-            echo "1. 打开面板 http://<NAS IP>:3065/ ，注册管理员"
-            echo '2. 在「网关 Key」页创建一把 Key'
-            echo "3. 客户端 base_url 填 http://<NAS IP>:3065/v1"
-            echo ''
-            echo '升级：在飞牛应用中心直接安装新版 fpk 即可（数据保留、旧内核自动备份、自检不过自动回滚）。'
-            echo ''
-            echo '详见仓库 README。'
           } > /tmp/notes.md
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Agent2API ${VERSION}（飞牛 fpk）" --notes-file /tmp/notes.md
           gh release edit "$TAG" --notes-file /tmp/notes.md
@@ -401,44 +266,23 @@ jobs:
 
   report:
     name: 记录构建状态
-    needs: [resolve, build, package]
-    if: ${{ always() }}
+    needs: [build, package]
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - name: 写入 status/last-build.json
         env:
-          RESOLVE: ${{ needs.resolve.result }}
-          BUILD: ${{ needs.build.result }}
-          PACKAGE: ${{ needs.package.result }}
-          VERSION: ${{ needs.resolve.outputs.version }}
-          SKIP: ${{ needs.resolve.outputs.skip }}
-          UP_REF: ${{ needs.resolve.outputs.ref }}
-          UP_SHA: ${{ needs.resolve.outputs.sha }}
+          RESULT_BUILD: ${{ needs.build.result }}
+          RESULT_PACKAGE: ${{ needs.package.result }}
         run: |
           mkdir -p status
-          {
-            printf '{\n'
-            printf '  "run_id": "%s",\n' "${GITHUB_RUN_ID}"
-            printf '  "run_number": "%s",\n' "${GITHUB_RUN_NUMBER}"
-            printf '  "event": "%s",\n' "${GITHUB_EVENT_NAME}"
-            printf '  "generated_at": "%s",\n' "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %Z')"
-            printf '  "resolve": "%s",\n' "${RESOLVE}"
-            printf '  "build": "%s",\n' "${BUILD}"
-            printf '  "package": "%s",\n' "${PACKAGE}"
-            printf '  "version": "%s",\n' "${VERSION}"
-            printf '  "skip": "%s",\n' "${SKIP}"
-            printf '  "upstream_ref": "%s",\n' "${UP_REF}"
-            printf '  "upstream_sha": "%s"\n' "${UP_SHA}"
-            printf '}\n'
-          } > status/last-build.json
+          printf '{\n  "generated_at": "%s",\n  "run_id": "%s",\n  "build": "%s",\n  "package": "%s",\n  "upstream_ref": "%s",\n  "upstream_sha": "%s",\n  "version": "%s"\n}\n' \
+            "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %Z')" "$GITHUB_RUN_ID" \
+            "$RESULT_BUILD" "$RESULT_PACKAGE" "$UPSTREAM_REF" "$UPSTREAM_SHA" "$VERSION" > status/last-build.json
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add status/last-build.json
-          git commit -m "构建状态：build=${BUILD} package=${PACKAGE}（run ${GITHUB_RUN_NUMBER}）" || echo '无变化'
-          for i in 1 2 3; do
-            git pull --rebase --autostash -q || true
-            git push -q && break || sleep 5
-          done
+          git add -f status/last-build.json
+          git commit -m "构建状态：build=$RESULT_BUILD package=$RESULT_PACKAGE（run ${GITHUB_RUN_NUMBER}）" || echo 无变化
+          for i in 1 2 3; do git pull --rebase --autostash -q || true; git push -q && break || sleep 5; done
           true
