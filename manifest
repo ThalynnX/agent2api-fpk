@@ -1,0 +1,18 @@
+appname=com.thalynnx.agent2api
+version=0.0.0
+display_name=Agent2API 网关
+desc=<p><b>Agent2API</b> 是「AI 路由网关 + Agent 客户端接管」：把多来源模型与客户端登录态统一成一套 API，在面板里做账号选路、模型映射、网关 Key、请求报表与客户端配置接管，接口兼容 OpenAI / Anthropic。</p><p>本包由 <a href="https://github.com/ThalynnX/agent2api-fpk">ThalynnX</a> 从上游 <a href="https://github.com/aimod-cc/Agent2API">aimod-cc/Agent2API</a> 最新源码在 GitHub Actions 原生编译并适配 fnOS：单文件 Rust 二进制，<b>不依赖 Docker / Node / Python</b>。一个进程同时提供 PC 面板、移动端 PWA（<code>/m</code>）、OpenAI / Anthropic 兼容网关（<code>/v1</code>）与客户端接管配置。</p><p>安装时自动按 CPU 架构（x86_64 / arm64）选择内核二进制，并保留上一版内核以便一键回滚。</p>
+platform=all
+source=thirdparty
+maintainer=ThalynnX
+maintainer_url=https://github.com/ThalynnX/agent2api-fpk
+distributor=ThalynnX
+distributor_url=https://github.com/ThalynnX/agent2api-fpk
+desktop_uidir=ui
+desktop_applaunchname=com.thalynnx.agent2api.main
+service_port=3065
+checkport=true
+ctl_stop=true
+os_min_version=1.1.8
+disable_authorization_path=false
+changelog=由 GitHub Actions 从上游最新源码编译，原生单二进制，按架构自动选核。

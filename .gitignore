@@ -1,0 +1,16 @@
+# 构建产物
+*.fpk
+out/
+payload/
+dist/
+stage-*/
+src/
+icons/
+
+# 由 CI 从上游源码取回，不提交
+app/agent2api/
+
+# 系统 / 编辑器
+.DS_Store
+*.log
+*.tmp
