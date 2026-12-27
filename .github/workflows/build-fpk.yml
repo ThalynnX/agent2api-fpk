@@ -2,6 +2,10 @@ name: 构建飞牛 fpk
 
 # 从上游 Agent2API 源码在 Actions 原生 cargo 编译（不用 docker buildx），
 # 失败时把带 set -x 的全量日志提交回仓库，保证能看到挂在哪。
+#
+# 已知坑：上游 desktop-tauri/src-tauri/.cargo/config.toml 设了
+#   [build] target-dir = "../../target"
+# 所以产物在仓库根的 target/ 下，而不是 src-tauri/target/。
 
 on:
   workflow_dispatch:
@@ -85,8 +89,11 @@ jobs:
           df -h /
           free -m
           cargo build --locked --release -p agent2api-server --target ${{ matrix.target }}
-          find target -maxdepth 4 -type f -name 'agent2api-server' -exec ls -lh {} +
-          BIN="target/${{ matrix.target }}/release/agent2api-server"
+          echo '--- 找产物（target-dir 被上游指到仓库根 ../../target）---'
+          BIN="$(find "$GITHUB_WORKSPACE/src" -type f -path "*/release/agent2api-server" -print | head -n1)"
+          echo "BIN=$BIN"
+          test -n "$BIN"
+          test -f "$BIN"
           ls -lh "$BIN"
           file "$BIN"
           readelf -h "$BIN" | grep -E 'Class|Machine' || true
@@ -113,24 +120,24 @@ jobs:
       - name: 失败时把日志提交回仓库
         if: failure()
         run: |
-          set -uo pipefail
+          set -uxo pipefail
           mkdir -p status
-          F="status/fail-${{ matrix.arch }}.log"
           {
             echo "run=${GITHUB_RUN_ID} arch=${{ matrix.arch }} at $(date -u +%FT%TZ)"
-            echo "job=${GITHUB_JOB} step_failed=yes"
             df -h /
             free -m
             echo '===== 日志尾部（最多 400KB）====='
             tail -c 400000 "build-${{ matrix.arch }}.log" 2>/dev/null || echo '(无日志)'
-          } > "$F"
+          } > /tmp/fail-${{ matrix.arch }}.log
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -f "$F"
-          git commit -m "失败日志：${{ matrix.arch }}（run ${GITHUB_RUN_NUMBER}）" || true
-          for i in 1 2 3; do
-            git pull --rebase --autostash -q || true
-            git push -q && { echo '日志已推送'; break; } || sleep 5
+          for i in 1 2 3 4 5; do
+            git fetch -q origin main || true
+            git checkout -q -B main origin/main || true
+            cp /tmp/fail-${{ matrix.arch }}.log status/fail-${{ matrix.arch }}.log
+            git add -f status/fail-${{ matrix.arch }}.log
+            git commit -m "失败日志：${{ matrix.arch }}（run ${GITHUB_RUN_NUMBER}）" || true
+            git push -q origin HEAD:main && { echo 日志已推送; break; } || sleep 5
           done
           true
 
@@ -250,17 +257,22 @@ jobs:
       - name: 失败时把打包日志提交回仓库
         if: failure()
         run: |
-          set -uo pipefail
+          set -uxo pipefail
           mkdir -p status
           {
             echo "run=${GITHUB_RUN_ID} package at $(date -u +%FT%TZ)"
             tail -c 400000 "$GITHUB_WORKSPACE/package.log" 2>/dev/null || echo '(无日志)'
-          } > status/fail-package.log
+          } > /tmp/fail-package.log
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -f status/fail-package.log
-          git commit -m "失败日志：package（run ${GITHUB_RUN_NUMBER}）" || true
-          for i in 1 2 3; do git pull --rebase --autostash -q || true; git push -q && break || sleep 5; done
+          for i in 1 2 3 4 5; do
+            git fetch -q origin main || true
+            git checkout -q -B main origin/main || true
+            cp /tmp/fail-package.log status/fail-package.log
+            git add -f status/fail-package.log
+            git commit -m "失败日志：package（run ${GITHUB_RUN_NUMBER}）" || true
+            git push -q origin HEAD:main && break || sleep 5
+          done
           true
 
   report:
