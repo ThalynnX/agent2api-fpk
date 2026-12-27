@@ -1,0 +1,50 @@
+[
+    {
+        "stepTitle": "Agent2API 配置",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "保存后会重启服务生效；数据、账号、Key 均不受影响。留空的项保持当前值不变。"
+            },
+            {
+                "type": "text",
+                "field": "wizard_admin_user",
+                "label": "管理员账号",
+                "initValue": ""
+            },
+            {
+                "type": "password",
+                "field": "wizard_admin_password",
+                "label": "重置管理员密码",
+                "initValue": ""
+            },
+            {
+                "type": "switch",
+                "field": "wizard_captcha",
+                "label": "登录页人机验证",
+                "initValue": "true"
+            },
+            {
+                "type": "switch",
+                "field": "wizard_self_update",
+                "label": "允许面板内一键更新",
+                "initValue": "false"
+            },
+            {
+                "type": "select",
+                "field": "wizard_timezone",
+                "label": "时区",
+                "initValue": "Asia/Shanghai",
+                "options": [
+                    {"label": "Asia/Shanghai（北京时间，推荐）", "value": "Asia/Shanghai"},
+                    {"label": "Asia/Hong_Kong", "value": "Asia/Hong_Kong"},
+                    {"label": "Asia/Taipei", "value": "Asia/Taipei"},
+                    {"label": "Asia/Tokyo", "value": "Asia/Tokyo"},
+                    {"label": "UTC", "value": "UTC"},
+                    {"label": "Europe/London", "value": "Europe/London"},
+                    {"label": "America/New_York", "value": "America/New_York"}
+                ]
+            }
+        ]
+    }
+]

@@ -1,0 +1,92 @@
+[
+    {
+        "stepTitle": "欢迎使用 Agent2API",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "<b>Agent2API</b> 是一个「AI 路由网关 + Agent 客户端接管」工具：把多来源模型与各类客户端登录态统一成一套 OpenAI / Anthropic 兼容 API，在一个面板里做账号选路、模型映射、网关 Key、请求报表与客户端配置接管。"
+            },
+            {
+                "type": "tips",
+                "helpText": "本包由 <a target=\"_blank\" href=\"https://github.com/ThalynnX/agent2api-fpk\">ThalynnX</a> 从上游 <a target=\"_blank\" href=\"https://github.com/aimod-cc/Agent2API\">aimod-cc/Agent2API</a> 源码在 GitHub Actions 编译。单文件 Rust 二进制，<b>不依赖 Docker / Node / Python</b>，安装通常 10 秒内完成。"
+            },
+            {
+                "type": "tips",
+                "helpText": "安装时自动按机型 CPU 选择 x86_64 或 arm64 内核，并实际启动自检一次；自检不通过会自动回退到上一版内核，不会留下一个起不来的应用。"
+            }
+        ]
+    },
+    {
+        "stepTitle": "管理员账号（可留空）",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "留空则首次打开面板时自行注册管理员；填写则启动后直接用该账号登录（适合无人值守部署）。"
+            },
+            {
+                "type": "text",
+                "field": "wizard_admin_user",
+                "label": "管理员账号",
+                "initValue": ""
+            },
+            {
+                "type": "password",
+                "field": "wizard_admin_password",
+                "label": "管理员密码",
+                "initValue": ""
+            }
+        ]
+    },
+    {
+        "stepTitle": "安全与更新",
+        "items": [
+            {
+                "type": "switch",
+                "field": "wizard_captcha",
+                "label": "登录页人机验证",
+                "initValue": "true"
+            },
+            {
+                "type": "tips",
+                "helpText": "面板暴露在局域网时建议开启。未创建任何网关 Key 前，<code>/v1</code> 接口默认拒绝服务（fail-closed），这是上游的预期行为。"
+            },
+            {
+                "type": "switch",
+                "field": "wizard_self_update",
+                "label": "允许面板内一键更新",
+                "initValue": "false"
+            },
+            {
+                "type": "tips",
+                "helpText": "开启后面板可直接拉官方新版覆盖程序。但<strong>本包建议保持关闭</strong>，升级请用 fnOS 应用中心安装新 fpk，才能保住「选内核 + 回滚」这一层保护。"
+            }
+        ]
+    },
+    {
+        "stepTitle": "时区",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "报表与请求日志按天切分都跟随该时区。选错会出现「今天为空、昨天里都是刚发生的请求」。"
+            },
+            {
+                "type": "select",
+                "field": "wizard_timezone",
+                "label": "时区",
+                "initValue": "Asia/Shanghai",
+                "options": [
+                    {"label": "Asia/Shanghai（北京时间，推荐）", "value": "Asia/Shanghai"},
+                    {"label": "Asia/Hong_Kong", "value": "Asia/Hong_Kong"},
+                    {"label": "Asia/Taipei", "value": "Asia/Taipei"},
+                    {"label": "Asia/Tokyo", "value": "Asia/Tokyo"},
+                    {"label": "UTC", "value": "UTC"},
+                    {"label": "Europe/London", "value": "Europe/London"},
+                    {"label": "America/New_York", "value": "America/New_York"}
+                ],
+                "rules": [
+                    {"required": true, "message": "请选择时区"}
+                ]
+            }
+        ]
+    }
+]

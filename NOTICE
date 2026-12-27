@@ -1,0 +1,27 @@
+Agent2API 飞牛 fpk 打包工程
+==========================
+
+本仓库（ThalynnX/agent2api-fpk）只做一件事：把上游 aimod-cc/Agent2API 的源码
+编译成飞牛 fnOS 可安装的应用包（.fpk），并在 GitHub Actions 上自动完成。
+
+1. 上游项目
+   - 仓库：https://github.com/aimod-cc/Agent2API
+   - 许可：GNU Affero General Public License v3.0（AGPL-3.0）
+   - 版权归上游作者所有
+
+2. 源码对应关系
+   - 本工程不修改上游源码，不做补丁，编译输入即上游对应提交的源码压缩包。
+   - 每次发布都会在 Release 说明与包内 agent2api/BUILD-INFO 中标注：
+     上游仓库、tag/分支、提交 SHA、构建时间与构建机。
+   - 需要对应源码时，按上述 tag/SHA 直接获取即可，等价于本包二进制的完整对应源码。
+
+3. 分发说明
+   - Release 中的二进制按上游原样编译分发，未做功能修改。
+   - 依据 AGPL-3.0，通过网络提供本服务的部署方同样需要向使用者提供对应源码。
+
+4. 本仓库自有内容
+   - manifest / cmd / config / wizard / app/ui 模板、构建工作流与说明文档
+   - 以 MIT 许可发布（见 LICENSE）
+
+5. 商标
+   - Agent2API 名称、图标与相关标识归上游作者；本包仅作第三方适配分发。
