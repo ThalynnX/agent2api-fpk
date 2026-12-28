@@ -1,14 +1,19 @@
 #!/bin/bash
-# 安装前检查：确认机型架构在包内支持范围内
+# 安装前检查：不再按架构名拦截。
+# 飞牛在 ARM 设备上会把 aarch64 上报成 arm / armv7l，按名字拒绝会直接触发
+# APP_INSTALL_FAILED_INSTALL_INIT_EXCEPTION（应用中心提示「不支持的 CPU 架构」）。
+# 真正的选核交给 install_callback：包内每套内核都真启动一次做自检，能跑才落盘。
 set -u
 
-ARCH="${TRIM_SYS_ARCH:-$(uname -m)}"
+ARCH="$(printf '%s' "${TRIM_SYS_ARCH:-$(uname -m)}")"
+LOG="${TRIM_TEMP_LOGFILE:-/tmp/agent2api-install.log}"
+
 case "$ARCH" in
-    x86_64|amd64|x64|aarch64|arm64)
+    x86_64|amd64|x64|aarch64|arm64|armv8l|armv7l|armv7|armv6l|arm|loongarch64|riscv64)
         exit 0
         ;;
     *)
-        printf '不支持的 CPU 架构：%s（本包支持 x86_64 与 arm64）\n' "$ARCH" > "${TRIM_TEMP_LOGFILE:-/tmp/agent2api-install.log}"
-        exit 1
+        printf '本机 CPU 架构为 %s，包内内核将在安装时逐个自检后自动选择。\n' "$ARCH" > "$LOG" 2>/dev/null
+        exit 0
         ;;
 esac
