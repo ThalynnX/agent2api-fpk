@@ -2,7 +2,7 @@ name: 构建飞牛 fpk
 
 # 飞牛 fnOS = Debian 12（glibc 2.36）。在 ubuntu-24.04 runner 上直接编译会链接到 glibc 2.39，
 # 装到飞牛上会报 "GLIBC_2.39 not found" 根本起不来，所以编译固定放在 debian:12 容器里做。
-# 每个步骤都把输出 tee 到文件，失败时把日志尾部回写到 status/fail-*.log，便于定位。
+# 容器内默认 shell 不是 bash（是 dash），`set -o pipefail` 会直接 exit 2，因此显式指定 shell: bash。
 
 on:
   workflow_dispatch:
@@ -39,6 +39,9 @@ jobs:
     runs-on: ubuntu-latest
     container: debian:12
     timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -157,7 +160,6 @@ jobs:
 
       - name: 打包
         run: |
-          exec > >(tee -a "$GITHUB_WORKSPACE/package.log") 2>&1
           set -euxo pipefail
           ls -l payload
           mkdir -p src
@@ -256,27 +258,6 @@ jobs:
           gh release edit "$TAG" --notes-file /tmp/notes.md
           gh release upload "$TAG" dist/* --clobber
           gh release view "$TAG" --json assets --jq '.assets[] | .name'
-
-      - name: 失败时回写日志
-        if: failure()
-        run: |
-          set -uxo pipefail
-          mkdir -p status
-          {
-            echo "run=${GITHUB_RUN_ID} package at $(date -u +%FT%TZ)"
-            tail -c 200000 "$GITHUB_WORKSPACE/package.log" 2>/dev/null || true
-          } > /tmp/fail-package.log 2>&1
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          for i in 1 2 3; do
-            git fetch -q origin main || true
-            git checkout -q -B main origin/main || true
-            cp /tmp/fail-package.log status/fail-package.log
-            git add -f status/fail-package.log
-            git commit -m "失败日志：package（run ${GITHUB_RUN_NUMBER}）" || true
-            git push -q origin HEAD:main && break || sleep 5
-          done
-          true
 
   report:
     name: 记录构建状态
