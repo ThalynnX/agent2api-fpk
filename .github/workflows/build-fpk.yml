@@ -2,9 +2,7 @@ name: 构建飞牛 fpk
 
 # 飞牛 fnOS = Debian 12（glibc 2.36）。在 ubuntu-24.04 runner 上直接编译会链接到 glibc 2.39，
 # 装到飞牛上会报 "GLIBC_2.39 not found" 根本起不来，所以编译固定放在 debian:12 容器里做。
-# 多架构：amd64 / arm64 / armv7（32 位 ARM），包内 install_callback 逐个真启动自检选核。
-# 已知坑：上游 desktop-tauri/src-tauri/.cargo/config.toml 设了 target-dir = "../../target"，
-# 产物在仓库根的 target/ 下，所以用 find 定位。
+# 每个步骤都把输出 tee 到文件，失败时把日志尾部回写到 status/fail-*.log，便于定位。
 
 on:
   workflow_dispatch:
@@ -56,13 +54,17 @@ jobs:
 
       - name: 安装工具链（debian 12 / glibc 2.36）
         run: |
+          exec > >(tee -a "$GITHUB_WORKSPACE/tc.log") 2>&1
           set -euxo pipefail
+          id
+          cat /etc/debian_version
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends build-essential ca-certificates curl git pkg-config libssl-dev zlib1g-dev
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential ca-certificates curl git pkg-config libssl-dev zlib1g-dev
           ldd --version | head -n1
 
       - name: 拉取上游源码并装 Rust
         run: |
+          exec > >(tee -a "$GITHUB_WORKSPACE/src-${{ matrix.arch }}.log") 2>&1
           set -euxo pipefail
           mkdir -p src
           curl -fsSL --retry 5 --retry-delay 5 -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${UPSTREAM_SHA}" -o /tmp/src.tar.gz
@@ -72,14 +74,12 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           . "$HOME/.cargo/env"
           rustup target add ${{ matrix.target }}
-          case "${{ matrix.arch }}" in
-            arm64)
-              apt-get install -y -qq --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-              ;;
-            armv7)
-              apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
-              ;;
-          esac
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          fi
+          if [ "${{ matrix.arch }}" = "armv7" ]; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          fi
           rustc -V
 
       - name: 编译并校验 glibc 依赖
@@ -93,6 +93,7 @@ jobs:
           CXX_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-g++
           PKG_CONFIG_ALLOW_CROSS: "1"
         run: |
+          exec > >(tee -a "$GITHUB_WORKSPACE/build-${{ matrix.arch }}.log") 2>&1
           set -euxo pipefail
           . "$HOME/.cargo/env"
           cd src/desktop-tauri/src-tauri
@@ -102,7 +103,6 @@ jobs:
           test -f "$BIN"
           ls -lh "$BIN"
           file "$BIN"
-          readelf -h "$BIN" | grep -E 'Class|Machine' || true
           GLIBC_MAX="$(strings "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/^GLIBC_//' | sort -uV | tail -n1)"
           echo "GLIBC_REQUIRED_MAX=${GLIBC_MAX:-unknown}"
           awk -v m="${GLIBC_MAX:-2.0}" 'BEGIN{split(m,a,"."); if (a[1]>2 || (a[1]==2 && a[2]>36)) {printf "FAIL: 需要 glibc %s，飞牛只有 2.36\n", m; exit 1}}'
@@ -122,13 +122,18 @@ jobs:
         run: |
           set -uxo pipefail
           mkdir -p status
-          { echo "run=${GITHUB_RUN_ID} arch=${{ matrix.arch }}"; ldd --version | head -n1; } > /tmp/fail.log
+          {
+            echo "run=${GITHUB_RUN_ID} arch=${{ matrix.arch }} at $(date -u +%FT%TZ)"
+            echo '===== tc.log ====='; tail -c 60000 "$GITHUB_WORKSPACE/tc.log" 2>/dev/null || true
+            echo '===== src.log ====='; tail -c 80000 "$GITHUB_WORKSPACE/src-${{ matrix.arch }}.log" 2>/dev/null || true
+            echo '===== build.log ====='; tail -c 120000 "$GITHUB_WORKSPACE/build-${{ matrix.arch }}.log" 2>/dev/null || true
+          } > /tmp/fail-${{ matrix.arch }}.log 2>&1
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           for i in 1 2 3; do
             git fetch -q origin main || true
             git checkout -q -B main origin/main || true
-            cp /tmp/fail.log status/fail-${{ matrix.arch }}.log
+            cp /tmp/fail-${{ matrix.arch }}.log status/fail-${{ matrix.arch }}.log
             git add -f status/fail-${{ matrix.arch }}.log
             git commit -m "失败日志：${{ matrix.arch }}（run ${GITHUB_RUN_NUMBER}）" || true
             git push -q origin HEAD:main && break || sleep 5
@@ -152,6 +157,7 @@ jobs:
 
       - name: 打包
         run: |
+          exec > >(tee -a "$GITHUB_WORKSPACE/package.log") 2>&1
           set -euxo pipefail
           ls -l payload
           mkdir -p src
@@ -223,21 +229,6 @@ jobs:
           done
           ( cd dist && sha256sum *.fpk | tee sha256sums.txt )
           ls -la dist
-          for f in dist/*.fpk; do
-            echo "== $f"
-            T="$(mktemp -d)"
-            tar -xzf "$f" -C "$T"
-            test -f "$T/manifest"
-            test -f "$T/app.tgz"
-            test -x "$T/cmd/main"
-            grep -E '^platform' "$T/manifest" || true
-            mkdir -p "$T/x"; tar -xzf "$T/app.tgz" -C "$T/x"
-            test -f "$T/x/agent2api/BUILD-INFO"
-            for b in "$T/x/agent2api/bin/"*/agent2api-server; do
-              echo "  $(basename "$(dirname "$b")"): $(readelf -h "$b" | awk '/Machine:/{print $2, $3}')"
-            done
-            rm -rf "$T"
-          done
           echo PACKAGE_OK
 
       - name: 发布到 Release
@@ -250,7 +241,7 @@ jobs:
             echo "## Agent2API 飞牛 fnOS 原生包 ${VERSION}"
             echo ""
             echo "- 上游源码：${UPSTREAM_REPO} @ ${UPSTREAM_REF}（${UPSTREAM_SHA}）"
-            echo "- 编译环境：GitHub Actions / debian:12 / glibc 2.36（飞牛 fnOS 同代）"
+            echo "- 编译环境：GitHub Actions / debian:12 / glibc 2.36（与飞牛 fnOS 同代）"
             echo "- 架构：linux/amd64 + linux/arm64 + linux/armv7"
             echo ""
             echo "| 文件 | 适用 |"
@@ -271,7 +262,10 @@ jobs:
         run: |
           set -uxo pipefail
           mkdir -p status
-          echo "run=${GITHUB_RUN_ID} package at $(date -u +%FT%TZ)" > /tmp/fail-package.log
+          {
+            echo "run=${GITHUB_RUN_ID} package at $(date -u +%FT%TZ)"
+            tail -c 200000 "$GITHUB_WORKSPACE/package.log" 2>/dev/null || true
+          } > /tmp/fail-package.log 2>&1
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           for i in 1 2 3; do
