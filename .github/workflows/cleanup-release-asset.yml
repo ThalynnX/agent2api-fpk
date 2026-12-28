@@ -1,7 +1,8 @@
-name: 清理 Release 里的过期资产
+name: 修复 Release 里的 arm64.fpk
 
-# 删掉 release fnos-v3.7.7 里已被 arm.fpk / universal.fpk 取代的旧资产 arm64.fpk。
-# 用 REST API 删除（gh release delete-asset 在本 runner 的 gh 版本上不可用）。
+# 老版本的 arm64.fpk 是「platform=arm 但只带 arm64 内核」的旧包，在飞牛上会被判架构不符。
+# 现在 ARM 统一下发 arm.fpk（platform=arm，arm64 + armv7 内核都在，安装时逐个自检选核），
+# 这里把 arm64.fpk 用同一份内容覆盖掉，避免有人装到旧包。
 # 不参与编译，也不会触发 build-fpk（build-fpk 的路径过滤器不含本文件）。
 
 on:
@@ -14,20 +15,20 @@ permissions:
   contents: write
 
 jobs:
-  cleanup:
+  fix-asset:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: 删除过期资产
+      - name: 用 arm.fpk 覆盖 arm64.fpk
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -uxo pipefail
+          set -euxo pipefail
           TAG="fnos-v3.7.7"
-          IDS="$(gh release view "$TAG" --json assets --jq '.assets[] | select(.name=="com.thalynnx.agent2api-3.7.7-arm64.fpk") | .id')"
-          echo "待删资产 ID: [$IDS]"
-          for id in $IDS; do
-            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${id}" && echo "已删除资产 $id" || echo "删除失败 $id"
-          done
+          gh release download "$TAG" -p "com.thalynnx.agent2api-3.7.7-arm.fpk" -O /tmp/arm.fpk --clobber
+          ls -l /tmp/arm.fpk
+          cp /tmp/arm.fpk com.thalynnx.agent2api-3.7.7-arm64.fpk
+          gh release upload "$TAG" com.thalynnx.agent2api-3.7.7-arm64.fpk --clobber
+          rm -f com.thalynnx.agent2api-3.7.7-arm64.fpk
           gh release view "$TAG" --json assets --jq '.assets[] | .name'
