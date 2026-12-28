@@ -1,5 +1,6 @@
 #!/bin/bash
 # Agent2API 生命周期主脚本：start / stop / status
+# 多架构：包内可携带 bin/{amd64,arm64,armv7}，启动时按本机实际 CPU 逐级探测，选第一个能跑起来的内核。
 set -u
 
 APP_DIR="${TRIM_APPDEST:-/var/apps/${TRIM_APPNAME}/target}"
@@ -20,37 +21,32 @@ PORT="${TRIM_SERVICE_PORT:-$PORT_DEFAULT}"
 mkdir -p "$LOG_DIR" 2>/dev/null
 log() { echo "$(date '+%F %T') - $*" >> "${LOG_DIR}/lifecycle.log" 2>/dev/null; }
 
-resolve_bin() {
-    local bin=""
-    if [ -f "$KERNEL_CONF" ]; then
-        bin="$(sed -n 's/^BINARY=//p' "$KERNEL_CONF" | head -n 1)"
-    fi
-    if [ -z "$bin" ] || [ ! -x "$bin" ]; then
-        case "$(uname -m)" in
-            aarch64|arm64) bin="${PKG_DIR}/bin/arm64/agent2api-server" ;;
-            *)             bin="${PKG_DIR}/bin/amd64/agent2api-server" ;;
-        esac
-    fi
-    printf '%s' "$bin"
+# 按本机架构给出候选内核标签，顺序即优先级
+arch_list() {
+    case "${TRIM_SYS_ARCH:-$(uname -m)}" in
+        x86_64|amd64|x64)               echo amd64 ;;
+        aarch64|arm64)                  echo arm64 ;;
+        armv8l|armv7l|armv7|armv6l|arm) echo armv7; echo arm64 ;;
+        *)                              echo amd64; echo arm64; echo armv7 ;;
+    esac
 }
 
 write_runner() {
-    local bin="$1"
-    {
-        echo '#!/bin/bash'
-        echo 'set -u'
-        echo "cd \"${PKG_DIR}\" || exit 1"
-        if [ -f "$ENV_FILE" ]; then echo "set -a; . \"${ENV_FILE}\"; set +a"; fi
-        echo "export AGENT2API_HOST=\"\${AGENT2API_HOST:-0.0.0.0}\""
-        echo "export AGENT2API_PROXY_PORT=\"\${AGENT2API_PROXY_PORT:-${PORT}}\""
-        echo "export AGENT2API_PROXY_HOME=\"\${AGENT2API_PROXY_HOME:-${DATA_DIR}}\""
-        echo "export AGENT2API_UI_DIR=\"\${AGENT2API_UI_DIR:-${UI_DIR}}\""
-        echo "export AGENT2API_SELF_UPDATE=\"\${AGENT2API_SELF_UPDATE:-0}\""
-        echo "export HOME=\"\${HOME:-${HOME_DIR}}\""
-        echo "export TZ=\"\${TZ:-${TRIM_SYS_TIMEZONE:-Asia/Shanghai}}\""
-        echo 'mkdir -p "$AGENT2API_PROXY_HOME" 2>/dev/null'
-        echo "exec \"${bin}\""
-    } > "$RUNNER"
+    cat > "$RUNNER" <<'RUNNER_TEMPLATE'
+#!/bin/bash
+set -u
+cd "$PKG_DIR" || exit 1
+if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE"; set +a; fi
+export AGENT2API_HOST="${AGENT2API_HOST:-0.0.0.0}"
+export AGENT2API_PROXY_PORT="${AGENT2API_PROXY_PORT:-$PORT}"
+export AGENT2API_PROXY_HOME="${AGENT2API_PROXY_HOME:-$DATA_DIR}"
+export AGENT2API_UI_DIR="${AGENT2API_UI_DIR:-$UI_DIR}"
+export AGENT2API_SELF_UPDATE="${AGENT2API_SELF_UPDATE:-0}"
+export HOME="${HOME:-$HOME_DIR}"
+export TZ="${TZ:-$SYS_TZ}"
+mkdir -p "$AGENT2API_PROXY_HOME" 2>/dev/null
+exec "$SEL_BIN"
+RUNNER_TEMPLATE
     chmod 0755 "$RUNNER"
 }
 
@@ -63,40 +59,75 @@ is_running() {
     return 0
 }
 
-do_start() {
-    if is_running; then
-        log '已在运行，忽略重复启动'
-        return 0
-    fi
-    local bin
-    bin="$(resolve_bin)"
-    if [ ! -x "$bin" ]; then
-        printf '找不到可执行内核：%s\n' "$bin" > "${TRIM_TEMP_LOGFILE:-${LOG_DIR}/start.log}"
-        log "启动失败：内核不存在 $bin"
-        return 1
-    fi
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; }
+
+# 用指定内核试启动；就绪返回 0，失败清理进程并返回 1
+try_start() {
+    local bin="$1" i pid
+    [ -x "$bin" ] || return 1
     mkdir -p "$DATA_DIR" 2>/dev/null || true
-    write_runner "$bin"
-    log "启动内核 $bin"
-    if [ "$(id -u)" -eq 0 ] && [ -n "${TRIM_USERNAME:-}" ] && [ "$TRIM_USERNAME" != "root" ]; then
-        nohup setpriv --reuid="${TRIM_UID:-$(id -u "$TRIM_USERNAME")}" --regid="${TRIM_GID:-$(id -g "$TRIM_USERNAME")}" --init-groups \
-            /bin/bash "$RUNNER" >> "${LOG_DIR}/server.log" 2>&1 &
+    export SEL_BIN="$bin"
+    write_runner
+    log "尝试启动内核 $bin"
+    if [ "$(id -u)" -eq 0 ] && [ -n "${TRIM_USERNAME:-}" ] && [ "$TRIM_USERNAME" != root ]; then
+        nohup setpriv --reuid="${TRIM_UID:-$(id -u "$TRIM_USERNAME")}" --regid="${TRIM_GID:-$(id -g "$TRIM_USERNAME")}" --init-groups /bin/bash "$RUNNER" >> "${LOG_DIR}/server.log" 2>&1 &
     else
         nohup /bin/bash "$RUNNER" >> "${LOG_DIR}/server.log" 2>&1 &
     fi
     echo $! > "$PID_FILE"
 
-    local i
     for i in $(seq 1 60); do
-        if is_running && (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
-            log "启动成功，面板端口 ${PORT}"
+        if is_running && port_open; then
+            log "启动成功（内核 $bin），面板端口 ${PORT}"
             return 0
         fi
         if ! is_running; then break; fi
         sleep 1
     done
-    log "启动未在 60 秒内就绪，详见 ${LOG_DIR}/server.log"
-    printf 'Agent2API 启动超时，请查看应用日志 logs/server.log\n' > "${TRIM_TEMP_LOGFILE:-${LOG_DIR}/start.log}"
+
+    log "内核 $bin 未能就绪，停止并尝试下一个候选"
+    pid="$(head -n 1 "$PID_FILE" 2>/dev/null | tr -d '[:space:]')"
+    if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null; sleep 1; kill -KILL "$pid" 2>/dev/null; fi
+    rm -f "$PID_FILE"
+    return 1
+}
+
+do_start() {
+    if is_running; then
+        log '已在运行，忽略重复启动'
+        return 0
+    fi
+
+    local conf_bin tried tag bin
+    export PKG_DIR ENV_FILE PORT DATA_DIR UI_DIR HOME_DIR
+    export SYS_TZ="${TRIM_SYS_TIMEZONE:-Asia/Shanghai}"
+
+    conf_bin=""
+    if [ -f "$KERNEL_CONF" ]; then
+        conf_bin="$(sed -n 's/^BINARY=//p' "$KERNEL_CONF" | head -n 1)"
+    fi
+    tried=""
+    if [ -n "$conf_bin" ] && [ -x "$conf_bin" ]; then
+        if try_start "$conf_bin"; then return 0; fi
+        tried="$conf_bin"
+    fi
+
+    for tag in $(arch_list); do
+        bin="${PKG_DIR}/bin/${tag}/agent2api-server"
+        [ "$bin" = "$tried" ] && continue
+        [ -x "$bin" ] || continue
+        if try_start "$bin"; then
+            {
+                echo "ARCH=${tag}"
+                echo "BINARY=${bin}"
+                echo "STATUS=ok"
+            } > "$KERNEL_CONF" 2>/dev/null || true
+            return 0
+        fi
+    done
+
+    echo "Agent2API 启动失败：本机 CPU（$(uname -m)）无法运行包内任何内核。详情见应用日志 logs/lifecycle.log" > "${TRIM_TEMP_LOGFILE:-${LOG_DIR}/start.log}"
+    log "启动失败：所有候选内核均未就绪（本机架构 $(uname -m)）"
     return 1
 }
 
@@ -130,7 +161,7 @@ case "${1:-}" in
         if is_running; then exit 0; else exit 3; fi
         ;;
     *)
-        printf '用法: %s start|stop|status\n' "$0" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
+        echo "用法: $0 start|stop|status" > "${TRIM_TEMP_LOGFILE:-/dev/null}"
         exit 1
         ;;
 esac
