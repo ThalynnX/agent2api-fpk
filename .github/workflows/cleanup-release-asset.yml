@@ -17,6 +17,8 @@ jobs:
   cleanup:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - name: 删除过期资产
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
