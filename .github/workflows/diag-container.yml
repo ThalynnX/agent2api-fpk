@@ -1,0 +1,32 @@
+name: 容器自检
+
+# 临时诊断工作流：逐个最小步骤定位 debian:12 容器里哪一步会挂。
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/diag-container.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    container: debian:12
+    steps:
+      - name: 1 id
+        run: id
+      - name: 2 apt-get update
+        run: apt-get update -qq
+      - name: 3 apt-get install
+        run: apt-get install -y -qq --no-install-recommends build-essential ca-certificates curl git pkg-config libssl-dev zlib1g-dev
+      - name: 4 ldd
+        run: ldd --version | head -n1
+      - name: 5 bash pipefail
+        run: bash -c 'set -euxo pipefail; echo pipefail-ok'
+      - name: 6 git
+        run: git --version
+      - name: 7 workspace
+        run: echo "ws=$GITHUB_WORKSPACE home=$HOME" && ls -ld "$GITHUB_WORKSPACE"
