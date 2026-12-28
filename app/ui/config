@@ -7,14 +7,14 @@
             "control": {
                 "accessPerm": "editable"
             },
-            "protocol": "",
+            "protocol": "http",
             "gatewayPrefix": "",
             "gatewaySocket": "",
             "title": "Agent2API",
             "icon": "images/icon-{0}.png",
             "type": "iframe",
-            "port": "${port}",
-            "url": ""
+            "port": "3065",
+            "url": "/"
         }
     }
 }
