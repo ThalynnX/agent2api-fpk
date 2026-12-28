@@ -1,7 +1,8 @@
 name: 清理 Release 里的过期资产
 
-# 只做一件事：删掉 release fnos-v3.7.7 里已被 arm.fpk / universal.fpk 取代的旧资产。
-# 不参与编译，也不会触发 build-fpk（路径过滤器不含本文件）。
+# 删掉 release fnos-v3.7.7 里已被 arm.fpk / universal.fpk 取代的旧资产 arm64.fpk。
+# 用 REST API 删除（gh release delete-asset 在本 runner 的 gh 版本上不可用）。
+# 不参与编译，也不会触发 build-fpk（build-fpk 的路径过滤器不含本文件）。
 
 on:
   push:
@@ -22,8 +23,9 @@ jobs:
         run: |
           set -uxo pipefail
           TAG="fnos-v3.7.7"
-          gh release view "$TAG" --json assets --jq '.assets[] | .name' || true
-          for A in com.thalynnx.agent2api-3.7.7-arm64.fpk; do
-            gh release delete-asset "$TAG" "$A" -y && echo "已删除 $A" || echo "跳过 $A（不存在或删除失败）"
+          IDS="$(gh release view "$TAG" --json assets --jq '.assets[] | select(.name=="com.thalynnx.agent2api-3.7.7-arm64.fpk") | .id')"
+          echo "待删资产 ID: [$IDS]"
+          for id in $IDS; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${id}" && echo "已删除资产 $id" || echo "删除失败 $id"
           done
           gh release view "$TAG" --json assets --jq '.assets[] | .name'
