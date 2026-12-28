@@ -1,8 +1,8 @@
 {
-  "generated_at": "2026-12-28 12:24:24 CST",
-  "run_id": "52222426947",
-  "build": "success",
-  "package": "success",
+  "generated_at": "2026-12-28 13:28:41 CST",
+  "run_id": "52231756323",
+  "build": "failure",
+  "package": "skipped",
   "upstream_ref": "v3.7.7",
   "upstream_sha": "ea45a84f8f46a11a1811a8cfd66745136d0041ec",
   "version": "3.7.7"
