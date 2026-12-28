@@ -1,13 +1,20 @@
 {
     ".url": {
         "com.thalynnx.agent2api.main": {
+            "noDisplay": false,
+            "allUsers": false,
+            "fileTypes": [],
+            "control": {
+                "accessPerm": "editable"
+            },
+            "protocol": "",
+            "gatewayPrefix": "",
+            "gatewaySocket": "",
             "title": "Agent2API",
             "icon": "images/icon-{0}.png",
-            "type": "url",
-            "protocol": "http",
-            "port": "3065",
-            "url": "/",
-            "allUsers": true
+            "type": "iframe",
+            "port": "${port}",
+            "url": ""
         }
     }
 }

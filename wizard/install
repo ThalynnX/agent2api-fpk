@@ -54,11 +54,11 @@
                 "type": "switch",
                 "field": "wizard_self_update",
                 "label": "允许面板内一键更新",
-                "initValue": "false"
+                "initValue": "true"
             },
             {
                 "type": "tips",
-                "helpText": "开启后面板可直接拉官方新版覆盖程序。但<strong>本包建议保持关闭</strong>，升级请用 fnOS 应用中心安装新 fpk，才能保住「选内核 + 回滚」这一层保护。"
+                "helpText": "开启后面板可直接拉官方新版覆盖当前内核，配置与数据保留，与飞牛商店版的默认行为一致。关闭则只能用应用中心安装新 fpk 升级。"
             }
         ]
     },

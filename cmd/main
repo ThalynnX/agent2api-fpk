@@ -16,7 +16,8 @@ ENV_FILE="${ETC_DIR}/agent2api.env"
 KERNEL_CONF="${VAR_DIR}/kernel.conf"
 RUNNER="${VAR_DIR}/run-agent2api.sh"
 PORT_DEFAULT=3065
-PORT="${TRIM_SERVICE_PORT:-$PORT_DEFAULT}"
+# 飞牛应用中心通过 port 变量下发端口（与商店版一致），其次才看 service_port / 默认值
+PORT="${port:-${TRIM_SERVICE_PORT:-$PORT_DEFAULT}}"
 
 mkdir -p "$LOG_DIR" 2>/dev/null
 log() { echo "$(date '+%F %T') - $*" >> "${LOG_DIR}/lifecycle.log" 2>/dev/null; }
@@ -41,7 +42,8 @@ export AGENT2API_HOST="${AGENT2API_HOST:-0.0.0.0}"
 export AGENT2API_PROXY_PORT="${AGENT2API_PROXY_PORT:-$PORT}"
 export AGENT2API_PROXY_HOME="${AGENT2API_PROXY_HOME:-$DATA_DIR}"
 export AGENT2API_UI_DIR="${AGENT2API_UI_DIR:-$UI_DIR}"
-export AGENT2API_SELF_UPDATE="${AGENT2API_SELF_UPDATE:-0}"
+# 面板一键更新默认开启（与飞牛商店版一致）；如需关闭可在应用配置里把该变量设为 0
+export AGENT2API_SELF_UPDATE="${AGENT2API_SELF_UPDATE:-1}"
 export HOME="${HOME:-$HOME_DIR}"
 export TZ="${TZ:-$SYS_TZ}"
 mkdir -p "$AGENT2API_PROXY_HOME" 2>/dev/null
