@@ -3,6 +3,9 @@ name: 构建飞牛 fpk
 # 从上游 Agent2API 源码在 Actions 原生 cargo 编译（不用 docker buildx），
 # 失败时把带 set -x 的全量日志提交回仓库，保证能看到挂在哪。
 #
+# 多架构：amd64 / arm64 / armv7（32 位 ARM，arm-linux-gnueabihf）。
+# 包内 cmd/install_callback 会对每个内核逐个自检，挑本机真正能跑的那个。
+#
 # 已知坑：上游 desktop-tauri/src-tauri/.cargo/config.toml 设了
 #   [build] target-dir = "../../target"
 # 所以产物在仓库根的 target/ 下，而不是 src-tauri/target/。
@@ -40,7 +43,7 @@ jobs:
   build:
     name: 编译内核（${{ matrix.arch }}）
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -49,6 +52,8 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - arch: arm64
             target: aarch64-unknown-linux-gnu
+          - arch: armv7
+            target: armv7-unknown-linux-gnueabihf
     steps:
       - uses: actions/checkout@v4
 
@@ -57,21 +62,24 @@ jobs:
           set -euxo pipefail
           exec > >(tee -a "$GITHUB_WORKSPACE/build-${{ matrix.arch }}.log") 2>&1
           mkdir -p src
-          curl -fsSL --retry 5 --retry-delay 5 \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${UPSTREAM_SHA}" -o /tmp/src.tar.gz
+          curl -fsSL --retry 5 --retry-delay 5 -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${UPSTREAM_SHA}" -o /tmp/src.tar.gz
           tar -xzf /tmp/src.tar.gz -C src --strip-components=1
           test -f src/desktop-tauri/src-tauri/Cargo.lock
           test -d src/desktop-tauri/ui
           du -sh src
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain stable
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           . "$HOME/.cargo/env"
           rustup target add ${{ matrix.target }}
-          if [ "${{ matrix.arch }}" = "arm64" ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-          fi
+          case "${{ matrix.arch }}" in
+            arm64)
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+              ;;
+            armv7)
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+              ;;
+          esac
           rustc -V
           cargo -V
 
@@ -79,8 +87,12 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+          CXX_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-g++
+          PKG_CONFIG_ALLOW_CROSS: "1"
         run: |
           set -euxo pipefail
           exec > >(tee -a "$GITHUB_WORKSPACE/build-${{ matrix.arch }}.log") 2>&1
@@ -149,7 +161,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 取回两个架构内核
+      - name: 取回各架构内核
         uses: actions/download-artifact@v4
         with:
           pattern: payload-*
@@ -162,9 +174,7 @@ jobs:
           exec > >(tee -a "$GITHUB_WORKSPACE/package.log") 2>&1
           ls -l payload
           mkdir -p src
-          curl -fsSL --retry 5 \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${UPSTREAM_SHA}" -o /tmp/src.tar.gz
+          curl -fsSL --retry 5 -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${UPSTREAM_SHA}" -o /tmp/src.tar.gz
           tar -xzf /tmp/src.tar.gz -C src --strip-components=1
           test -d src/desktop-tauri/ui
           curl -sfL --retry 5 -o /tmp/fnpack "https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64"
@@ -173,25 +183,36 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq librsvg2-bin
           mkdir -p icons app/ui/images
-          rsvg-convert -w 64  -h 64  -o icons/ICON.PNG     assets/icon.svg
+          rsvg-convert -w 64 -h 64 -o icons/ICON.PNG assets/icon.svg
           rsvg-convert -w 256 -h 256 -o icons/ICON_256.PNG assets/icon.svg
-          cp icons/ICON.PNG     app/ui/images/icon-64.png
+          cp icons/ICON.PNG app/ui/images/icon-64.png
           cp icons/ICON_256.PNG app/ui/images/icon-256.png
-          mkdir -p app/agent2api/bin/amd64 app/agent2api/bin/arm64 app/agent2api/webui
+          mkdir -p app/agent2api/bin/amd64 app/agent2api/bin/arm64 app/agent2api/bin/armv7 app/agent2api/webui
           install -m 0755 payload/agent2api-server-amd64 app/agent2api/bin/amd64/agent2api-server
           install -m 0755 payload/agent2api-server-arm64 app/agent2api/bin/arm64/agent2api-server
+          if [ -f payload/agent2api-server-armv7 ]; then
+            install -m 0755 payload/agent2api-server-armv7 app/agent2api/bin/armv7/agent2api-server
+          else
+            echo 'WARN: armv7 内核缺失，包内不含 32 位 ARM 内核'
+            rmdir app/agent2api/bin/armv7 2>/dev/null || true
+          fi
           cp -a src/desktop-tauri/ui/. app/agent2api/webui/
           test -f app/agent2api/webui/index.html
           test -f app/ui/config
-          printf 'upstream_repo=%s\nupstream_ref=%s\nupstream_sha=%s\nbase_version=%s\npackage_version=%s\nbuilt_at=%s\nbuilt_on=%s\ntargets=%s\n' \
-            "$UPSTREAM_REPO" "$UPSTREAM_REF" "$UPSTREAM_SHA" "$VERSION" "$VERSION" \
-            "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %Z')" \
-            "GitHub Actions / ubuntu-latest / cargo (LTO off)" \
-            "linux/amd64,linux/arm64" > app/agent2api/BUILD-INFO
+          {
+            echo "upstream_repo=${UPSTREAM_REPO}"
+            echo "upstream_ref=${UPSTREAM_REF}"
+            echo "upstream_sha=${UPSTREAM_SHA}"
+            echo "base_version=${VERSION}"
+            echo "package_version=${VERSION}"
+            echo "built_at=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %Z')"
+            echo "built_on=GitHub Actions / ubuntu-latest / cargo (LTO off)"
+            echo "targets=linux/amd64,linux/arm64,linux/armv7"
+          } > app/agent2api/BUILD-INFO
           SHORT="${UPSTREAM_SHA:0:7}"
-          CHANGELOG="构建：上游 ${UPSTREAM_REF}（${SHORT}），原生单二进制，安装时按 CPU 架构自动选内核，并保留上一版内核可回滚。"
+          CHANGELOG="构建：上游 ${UPSTREAM_REF}（${SHORT}），原生单二进制，包内 x86_64 / arm64 / armv7 内核按本机 CPU 逐个自检自动选型，并保留上一版内核可回滚。"
           mkdir -p dist
-          for V in universal x86_64 arm64; do
+          for V in universal x86_64 arm; do
             S="stage-${V}"
             rm -rf "$S"; mkdir -p "$S"
             cp -a app cmd config wizard "$S/"
@@ -203,10 +224,19 @@ jobs:
             ' manifest > "$S/manifest"
             chmod +x "$S"/cmd/*
             case "$V" in
-              universal) sed -i 's/^platform=.*/platform=all/' "$S/manifest" ;;
-              x86_64)    sed -i 's/^platform=.*/platform=x86/' "$S/manifest"; rm -rf "$S/app/agent2api/bin/arm64" ;;
-              arm64)     sed -i 's/^platform=.*/platform=arm/' "$S/manifest"; rm -rf "$S/app/agent2api/bin/amd64" ;;
+              universal)
+                sed -i 's/^platform=.*/platform=all/' "$S/manifest"
+                ;;
+              x86_64)
+                sed -i 's/^platform=.*/platform=x86/' "$S/manifest"
+                rm -rf "$S/app/agent2api/bin/arm64" "$S/app/agent2api/bin/armv7"
+                ;;
+              arm)
+                sed -i 's/^platform=.*/platform=arm/' "$S/manifest"
+                rm -rf "$S/app/agent2api/bin/amd64"
+                ;;
             esac
+            test -n "$(ls -A "$S/app/agent2api/bin")"
             ( cd "$S" && fnpack build --nosign )
             cp "${S}/${APP_ID}.fpk" "dist/${APP_ID}-${VERSION}-${V}.fpk"
           done
@@ -219,6 +249,7 @@ jobs:
             test -f "$T/manifest"
             test -f "$T/app.tgz"
             test -x "$T/cmd/main"
+            grep -E '^platform' "$T/manifest" || true
             mkdir -p "$T/x"; tar -xzf "$T/app.tgz" -C "$T/x"
             test -f "$T/x/agent2api/BUILD-INFO"
             for b in "$T/x/agent2api/bin/"*/agent2api-server; do
@@ -239,20 +270,20 @@ jobs:
             echo ""
             echo "- 上游源码：${UPSTREAM_REPO} @ ${UPSTREAM_REF}（${UPSTREAM_SHA}）"
             echo "- 打包工程：${GITHUB_REPOSITORY} @ ${GITHUB_SHA}"
-            echo "- 编译：GitHub Actions · cargo · linux/amd64 + linux/arm64"
+            echo "- 编译：GitHub Actions · cargo · linux/amd64 + linux/arm64 + linux/armv7"
             echo ""
             echo "| 文件 | 适用 |"
             echo "| --- | --- |"
-            echo "| ${APP_ID}-${VERSION}-universal.fpk | 双架构内核，安装时自动选核（推荐） |"
-            echo "| ${APP_ID}-${VERSION}-x86_64.fpk | 仅 x86_64 NAS |"
-            echo "| ${APP_ID}-${VERSION}-arm64.fpk | 仅 ARM NAS |"
+            echo "| ${APP_ID}-${VERSION}-universal.fpk | x86_64 / arm64 / armv7 内核全带，安装时逐个自检自动选核（推荐） |"
+            echo "| ${APP_ID}-${VERSION}-x86_64.fpk | 仅 x86_64 NAS，体积小 |"
+            echo "| ${APP_ID}-${VERSION}-arm.fpk | ARM NAS（arm64 与 32 位 armv7 内核都在，按本机 CPU 自选） |"
             echo ""
             echo "packaging_commit=${GITHUB_SHA}"
           } > /tmp/notes.md
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Agent2API ${VERSION}（飞牛 fpk）" --notes-file /tmp/notes.md
           gh release edit "$TAG" --notes-file /tmp/notes.md
           gh release upload "$TAG" dist/* --clobber
-          gh release view "$TAG" --json assets --jq '.assets[] | "\(.name)  \(.size) bytes"'
+          gh release view "$TAG" --json assets --jq '.assets[] | .name'
 
       - name: 失败时把打包日志提交回仓库
         if: failure()
@@ -288,9 +319,7 @@ jobs:
           RESULT_PACKAGE: ${{ needs.package.result }}
         run: |
           mkdir -p status
-          printf '{\n  "generated_at": "%s",\n  "run_id": "%s",\n  "build": "%s",\n  "package": "%s",\n  "upstream_ref": "%s",\n  "upstream_sha": "%s",\n  "version": "%s"\n}\n' \
-            "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %Z')" "$GITHUB_RUN_ID" \
-            "$RESULT_BUILD" "$RESULT_PACKAGE" "$UPSTREAM_REF" "$UPSTREAM_SHA" "$VERSION" > status/last-build.json
+          jq -n --arg ts "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %Z')" --arg run "$GITHUB_RUN_ID" --arg b "$RESULT_BUILD" --arg p "$RESULT_PACKAGE" --arg r "$UPSTREAM_REF" --arg s "$UPSTREAM_SHA" --arg v "$VERSION" '{generated_at:$ts, run_id:$run, build:$b, package:$p, upstream_ref:$r, upstream_sha:$s, version:$v}' > status/last-build.json
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -f status/last-build.json
