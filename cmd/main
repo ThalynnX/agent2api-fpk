@@ -11,6 +11,7 @@ PKG_DIR="${APP_DIR}/agent2api"
 UI_DIR="${PKG_DIR}/webui"
 LOG_DIR="${VAR_DIR}/logs"
 DATA_DIR="${VAR_DIR}/data"
+APP_TMP="${VAR_DIR}/tmp"
 PID_FILE="${VAR_DIR}/agent2api.pid"
 ENV_FILE="${ETC_DIR}/agent2api.env"
 KERNEL_CONF="${VAR_DIR}/kernel.conf"
@@ -19,7 +20,7 @@ PORT_DEFAULT=3065
 # 飞牛应用中心通过 port 变量下发端口（与商店版一致），其次才看 service_port / 默认值
 PORT="${port:-${TRIM_SERVICE_PORT:-$PORT_DEFAULT}}"
 
-mkdir -p "$LOG_DIR" 2>/dev/null
+mkdir -p "$LOG_DIR" "$APP_TMP" 2>/dev/null
 log() { echo "$(date '+%F %T') - $*" >> "${LOG_DIR}/lifecycle.log" 2>/dev/null; }
 
 # 按本机架构给出候选内核标签，顺序即优先级
@@ -44,6 +45,9 @@ export AGENT2API_PROXY_HOME="${AGENT2API_PROXY_HOME:-$DATA_DIR}"
 export AGENT2API_UI_DIR="${AGENT2API_UI_DIR:-$UI_DIR}"
 # 面板一键更新默认开启（与飞牛商店版一致）；如需关闭可在应用配置里把该变量设为 0
 export AGENT2API_SELF_UPDATE="${AGENT2API_SELF_UPDATE:-1}"
+# 飞牛 /tmp 是 2G 内存盘，整库恢复/备份会写大文件，统一改到数据盘
+mkdir -p "$APP_TMP" 2>/dev/null
+export TMPDIR="${TMPDIR:-$APP_TMP}"
 export HOME="${HOME:-$HOME_DIR}"
 export TZ="${TZ:-$SYS_TZ}"
 mkdir -p "$AGENT2API_PROXY_HOME" 2>/dev/null
@@ -101,7 +105,7 @@ do_start() {
     fi
 
     local conf_bin tried tag bin
-    export PKG_DIR ENV_FILE PORT DATA_DIR UI_DIR HOME_DIR
+    export PKG_DIR ENV_FILE PORT DATA_DIR UI_DIR HOME_DIR APP_TMP
     export SYS_TZ="${TRIM_SYS_TIMEZONE:-Asia/Shanghai}"
 
     conf_bin=""
