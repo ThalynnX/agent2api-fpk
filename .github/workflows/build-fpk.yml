@@ -24,10 +24,10 @@ concurrency:
 
 env:
   UPSTREAM_REPO: aimod-cc/Agent2API
-  UPSTREAM_REF: v3.7.7
-  UPSTREAM_SHA: ea45a84f8f46a11a1811a8cfd66745136d0041ec
+  UPSTREAM_REF: v3.7.9
+  UPSTREAM_SHA: 179edcc7cc66a3dab39ec84d7b820378102ccb24
   APP_ID: com.thalynnx.agent2api
-  VERSION: 3.7.7
+  VERSION: 3.7.9
 
 jobs:
   build:
@@ -139,6 +139,8 @@ jobs:
           rsvg-convert -w 256 -h 256 -o icons/ICON_256.PNG assets/icon.svg
           cp icons/ICON.PNG app/ui/images/icon-64.png
           cp icons/ICON_256.PNG app/ui/images/icon-256.png
+          cp icons/ICON.PNG app/ui/images/icon_64.png
+          cp icons/ICON_256.PNG app/ui/images/icon_256.png
           mkdir -p app/agent2api/bin/amd64 app/agent2api/bin/arm64 app/agent2api/bin/armv7 app/agent2api/webui
           install -m 0755 payload/agent2api-server-amd64 app/agent2api/bin/amd64/agent2api-server
           install -m 0755 payload/agent2api-server-arm64 app/agent2api/bin/arm64/agent2api-server
@@ -155,7 +157,7 @@ jobs:
             echo "targets=linux/amd64,linux/arm64,linux/armv7"
           } > app/agent2api/BUILD-INFO
           SHORT="${UPSTREAM_SHA:0:7}"
-          CHANGELOG="构建：上游 ${UPSTREAM_REF}（${SHORT}），在 debian:12 内编译（glibc 2.36，适配飞牛），包内 x86_64 / arm64 / armv7 内核按本机 CPU 逐个自检自动选型。"
+          CHANGELOG="构建：上游 ${UPSTREAM_REF}（${SHORT}），在 debian:12 内编译（glibc 2.36，适配飞牛），包内 x86_64 / arm64 / armv7 内核按本机 CPU 逐个自检自动选型；入口 iframe + 固定 3065；面板一键更新默认开启；TMPDIR 指向数据盘。"
           mkdir -p dist
           for V in universal x86_64 arm; do
             S="stage-${V}"
