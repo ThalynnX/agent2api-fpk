@@ -1,9 +1,9 @@
 {
-  "generated_at": "2026-12-29 10:47:49 CST",
-  "run_id": "52434354035",
+  "generated_at": "2026-12-30 02:17:51 CST",
+  "run_id": "52581854368",
   "build": "success",
   "package": "success",
-  "upstream_ref": "v3.7.7",
-  "upstream_sha": "ea45a84f8f46a11a1811a8cfd66745136d0041ec",
-  "version": "3.7.7"
+  "upstream_ref": "v3.7.9",
+  "upstream_sha": "179edcc7cc66a3dab39ec84d7b820378102ccb24",
+  "version": "3.7.9"
 }
