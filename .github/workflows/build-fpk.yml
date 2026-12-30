@@ -24,10 +24,10 @@ concurrency:
 
 env:
   UPSTREAM_REPO: aimod-cc/Agent2API
-  UPSTREAM_REF: v3.7.9
-  UPSTREAM_SHA: 179edcc7cc66a3dab39ec84d7b820378102ccb24
+  UPSTREAM_REF: v3.7.10
+  UPSTREAM_SHA: 7e204c5749bc699d58e9113817ff4c511289e652
   APP_ID: com.thalynnx.agent2api
-  VERSION: 3.7.9
+  VERSION: 3.7.10
 
 jobs:
   build:
