@@ -2,6 +2,11 @@ name: 构建飞牛 fpk
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: 强制重建最新上游版本（即使已存在）
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -13,7 +18,7 @@ on:
       - 'assets/**'
       - '.github/workflows/build-fpk.yml'
   schedule:
-    - cron: '45 19 * * *'
+    - cron: '15 */2 * * *'
 
 permissions:
   contents: write
@@ -24,17 +29,55 @@ concurrency:
 
 env:
   UPSTREAM_REPO: aimod-cc/Agent2API
-  UPSTREAM_REF: v3.7.10
-  UPSTREAM_SHA: 7e204c5749bc699d58e9113817ff4c511289e652
   APP_ID: com.thalynnx.agent2api
-  VERSION: 3.7.10
 
 jobs:
+  check:
+    name: 查上游新版
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.c.outputs.build }}
+      ref: ${{ steps.c.outputs.ref }}
+      sha: ${{ steps.c.outputs.sha }}
+      version: ${{ steps.c.outputs.version }}
+    steps:
+      - name: 比较上游最新版与已发布版本
+        id: c
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          REF=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" | jq -r '.tag_name')
+          VERSION="${REF#v}"
+          SHA=$(git ls-remote --tags "https://github.com/${UPSTREAM_REPO}" "refs/tags/${REF}^{}" | awk '{print $1}' | head -1 || true)
+          if [ -z "${SHA}" ]; then SHA=$(git ls-remote "https://github.com/${UPSTREAM_REPO}" "refs/tags/${REF}" | awk '{print $1}' | head -1); fi
+          test -n "${SHA}"
+          EXIST=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${{ github.repository }}/releases/tags/fnos-v${VERSION}" 2>/dev/null | jq -r '.id // empty' || true)
+          if [ "${FORCE:-false}" = "true" ]; then BUILD=true;
+          elif [ -z "${EXIST}" ]; then BUILD=true; else BUILD=false; fi
+          {
+            echo "上游最新：${REF}（${SHA}）"
+            echo "已有同名发布：${EXIST:-无}"
+            echo "本次是否编译：${BUILD}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build=${BUILD}" >> "$GITHUB_OUTPUT"
+
   build:
     name: 编译内核（${{ matrix.arch }}）
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
     container: debian:12
     timeout-minutes: 150
+    env:
+      UPSTREAM_REF: ${{ needs.check.outputs.ref }}
+      UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
+      VERSION: ${{ needs.check.outputs.version }}
     defaults:
       run:
         shell: bash
@@ -54,7 +97,7 @@ jobs:
         run: |
           set -eux
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential binutils file ca-certificates curl git pkg-config libssl-dev zlib1g-dev
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential binutils file ca-certificates curl git jq pkg-config libssl-dev zlib1g-dev
           { echo "### 工具链 ${{ matrix.arch }}"; ldd --version 2>&1 | sed -n '1p' || true; } >> "$GITHUB_STEP_SUMMARY"
       - name: 拉取源码与 Rust
         run: |
@@ -111,9 +154,14 @@ jobs:
 
   package:
     name: 打包 fpk
-    needs: build
+    needs: [check, build]
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      UPSTREAM_REF: ${{ needs.check.outputs.ref }}
+      UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
+      VERSION: ${{ needs.check.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: 取回内核
@@ -206,9 +254,26 @@ jobs:
           gh release edit "$TAG" --notes-file /tmp/notes.md
           gh release upload "$TAG" dist/* --clobber
 
+  cleanup:
+    name: 清理旧版
+    needs: [check, package]
+    if: needs.package.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 只保留最新一版
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP: fnos-v${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release list -R "${{ github.repository }}" --limit 50 --json tagName --jq '.[].tagName' | while read -r T; do
+            case "$T" in fnos-v*) [ "$T" = "$KEEP" ] && continue; gh release delete "$T" -R "${{ github.repository }}" --yes --cleanup-tag || true ;; esac
+          done
+
   report:
     name: 记录状态
-    needs: [build, package]
+    needs: [check, build, package]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -217,9 +282,13 @@ jobs:
         env:
           RESULT_BUILD: ${{ needs.build.result }}
           RESULT_PACKAGE: ${{ needs.package.result }}
+          SHOULD: ${{ needs.check.outputs.build }}
+          REF: ${{ needs.check.outputs.ref }}
+          SHA: ${{ needs.check.outputs.sha }}
+          VER: ${{ needs.check.outputs.version }}
         run: |
           mkdir -p status
-          jq -n --arg ts "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %Z')" --arg run "$GITHUB_RUN_ID" --arg b "$RESULT_BUILD" --arg p "$RESULT_PACKAGE" --arg r "$UPSTREAM_REF" --arg s "$UPSTREAM_SHA" --arg v "$VERSION" '{generated_at:$ts, run_id:$run, build:$b, package:$p, upstream_ref:$r, upstream_sha:$s, version:$v}' > status/last-build.json
+          jq -n --arg ts "$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %Z')" --arg run "$GITHUB_RUN_ID" --arg b "$RESULT_BUILD" --arg p "$RESULT_PACKAGE" --arg r "$REF" --arg s "$SHA" --arg v "$VER" --arg should "$SHOULD" '{generated_at:$ts, run_id:$run, build:$b, package:$p, upstream_ref:$r, upstream_sha:$s, version:$v, triggered_build:$should}' > status/last-build.json
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -f status/last-build.json
